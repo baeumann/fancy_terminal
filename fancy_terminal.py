@@ -1,4 +1,4 @@
-import sys, os, subprocess, math, traceback, re, time, shutil, platform, getpass
+import sys, os, subprocess, math, traceback, re, time, shutil, platform, getpass, ctypes
 import glob, datetime, fnmatch, warnings, stat, codecs, signal, threading
 warnings.filterwarnings("ignore", message=r".*sipPyTypeDict.*")
 from collections import deque
@@ -11,7 +11,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QFont, QTextCursor, QColor, QTextCharFormat, QTextBlockFormat, QPainter, QPen,
-    QBrush, QLinearGradient, QRadialGradient, QPainterPath
+    QBrush, QLinearGradient, QRadialGradient, QPainterPath, QIcon
 )
 
 
@@ -2088,7 +2088,18 @@ class FancyTerminal(QWidget):
 def main():
     def hook(t, v, tb): traceback.print_exception(t, v, tb)
     sys.excepthook = hook
+    if sys.platform == "win32":
+        myappid = "mycompany.fancyterminal.app.1.0"  # Any unique string works
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
+
     app = QApplication(sys.argv)
+
+    # 2. Resolve the bundled icon path safely for Nuitka --onefile
+    basedir = os.path.dirname(__file__)
+    icon_path = os.path.join(basedir, "fancy_icon.png")
+
+    # 3. Apply the icon to the entire application (title bar + taskbar)
+    app.setWindowIcon(QIcon(icon_path))
     win = FancyTerminal(); win.show()
     sys.exit(app.exec())
 

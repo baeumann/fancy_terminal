@@ -294,4 +294,4 @@ pyinstaller --onefile fancy_terminal.py
 
 with icon
 
-python -m nuitka --standalone --onefile --windows-console-mode=disable --windows-icon-from-ico=fancy_icon.png --enable-plugin=pyqt6 --nofollow-import-to=psutil --include-package=psutil fancy_terminal.py
+python -m nuitka --standalone --onefile --windows-console-mode=disable --windows-icon-from-ico=fancy_icon.png --include-data-file=fancy_icon.png=fancy_icon.png --enable-plugin=pyqt6 --nofollow-import-to=psutil --include-package=psutil fancy_terminal.py
