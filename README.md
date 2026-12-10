@@ -291,3 +291,7 @@ python -m nuitka --standalone --onefile --windows-console-mode=disable --enable-
 or
 
 pyinstaller --onefile fancy_terminal.py
+
+with icon
+
+python -m nuitka --standalone --onefile --windows-console-mode=disable --windows-icon-from-ico=fancy_icon.png --enable-plugin=pyqt6 --nofollow-import-to=psutil --include-package=psutil fancy_terminal.py
