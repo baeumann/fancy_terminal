@@ -311,7 +311,10 @@ def nuitka_command(a, target, png, native, builddir, stamp):
     folder = a.mode == "folder" or target == "macos"
     cmd = [sys.executable, "-m", "nuitka"]
     if "--mode=COMPILATION_MODE" in text:                                # Nuitka >= 2.5
-        cmd.append("--mode=standalone" if folder else "--mode=onefile")
+        # Nuitka >= 4.4 refuses --mode=standalone together with --macos-create-app-bundle ("deprecated options that
+        # specify mode"); for an .app it has its own mode, app-dist (= standalone folder inside an app bundle).
+        app_mode = target == "macos" and "app-dist" in text
+        cmd.append("--mode=app-dist" if app_mode else "--mode=standalone" if folder else "--mode=onefile")
     else:
         cmd += ["--standalone"] + ([] if folder else ["--onefile"])
     cmd += ["--enable-plugin=pyqt6", "--assume-yes-for-downloads", "--output-dir=" + str(builddir / "nuitka")]
@@ -343,7 +346,8 @@ def nuitka_command(a, target, png, native, builddir, stamp):
             cmd.append("--windows-icon-from-ico=%s" % native)
         cmd += ["--product-name=Fancy Terminal", "--file-version=" + stamp, "--product-version=" + stamp]
     elif target == "macos":
-        cmd.append("--macos-create-app-bundle")
+        if not (target == "macos" and "--mode=app-dist" in cmd):
+            cmd.append("--macos-create-app-bundle")
         if native:
             cmd.append("--macos-app-icon=%s" % native)
 
@@ -368,6 +372,9 @@ def nuitka_artifact(builddir, stem, target, folder):
     for n in names:
         if (out / n).exists():
             return out / n
+    if target == "macos":
+        for p in sorted(out.glob("*.app")):                              # whatever bundle name Nuitka chose
+            return p
     die("Nuitka finished but I can't find its result in %s (looked for %s)." % (out, ", ".join(names)))
 
 
