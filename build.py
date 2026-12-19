@@ -221,7 +221,12 @@ def bundle_dists(a):
 
 
 def bundle_imports(dists):
-    """Import names to bundle: the packages themselves and everything they depend on (as far as installed)."""
+    """Import names to bundle: the requested packages and everything they really depend on on THIS machine.
+    Dependencies whose environment marker is false here (e.g. importlib-metadata; python_version < "3.8"),
+    extras, and anything not installed or not importable are left out - the compiler aborts on a missing package."""
+    import importlib.util
+    norm = lambda n: re.sub(r"[-_.]+", "-", n).lower()
+    requested = {norm(d) for d in dists}
     names, seen, todo = [], set(), list(dists)
     try:
         import importlib.metadata as md
@@ -231,24 +236,53 @@ def bundle_imports(dists):
     by_dist = {}
     for imp, ds in tops.items():
         for d in ds:
-            by_dist.setdefault(re.sub(r"[-_.]+", "-", d).lower(), []).append(imp)
+            by_dist.setdefault(norm(d), []).append(imp)
+    try:
+        from packaging.requirements import Requirement
+    except Exception:
+        Requirement = None
+
+    def wanted(req):                                             # -> dependency name, or None if it doesn't apply here
+        try:
+            if Requirement:
+                r = Requirement(req)
+                return r.name if r.marker is None or r.marker.evaluate({"extra": ""}) else None
+        except Exception:
+            pass
+        m = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", req)
+        return m.group(1) if m and ";" not in req else None
+
+    def importable(i):
+        try:
+            return importlib.util.find_spec(i) is not None
+        except Exception:
+            return False
     while todo:
-        d = re.sub(r"[-_.]+", "-", todo.pop(0)).lower()
+        d = norm(todo.pop(0))
         if d in seen:
             continue
         seen.add(d)
-        imps = by_dist.get(d) or [IMPORT_NAME.get(d, d.replace("-", "_"))]
-        for i in imps:
-            if not i.startswith("_") and i not in names:
-                names.append(i)
+        installed = False
         if md:
             try:
+                md.distribution(d); installed = True
+            except Exception:
+                pass
+        if not installed and d not in requested:
+            continue                                             # an optional/unneeded dependency that isn't here
+        imps = by_dist.get(d) or [IMPORT_NAME.get(d, d.replace("-", "_"))]
+        for i in imps:
+            if i.startswith("_") or i in names:
+                continue
+            if installed and not importable(i):
+                continue
+            names.append(i)
+        if installed:
+            try:
                 for r in md.requires(d) or []:
-                    if "extra ==" in r.replace("'", '"').replace('extra=="', 'extra == "'):
-                        continue
-                    m = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", r)
-                    if m:
-                        todo.append(m.group(1))
+                    dep = wanted(r)
+                    if dep:
+                        todo.append(dep)
             except Exception:
                 pass
     return names
