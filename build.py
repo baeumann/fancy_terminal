@@ -168,6 +168,8 @@ def qt_modules(a):
         n = raw.strip()
         if not n:
             continue
+        if n.lower() in ("none", "-"):
+            continue
         if n.lower() == "all":                                          # every module of the installed PyQt6
             try:
                 import PyQt6
@@ -206,7 +208,7 @@ def bundle_dists(a):
 
     def add(n):
         n = n.strip().lower().replace("_", "-")
-        if not n:
+        if not n or n in ("none", "-"):
             return
         if n in BUNDLE_PRESETS:
             for m in BUNDLE_PRESETS[n]:
@@ -384,17 +386,18 @@ def main():
     ap.add_argument("--out", type=Path, default=HERE / "dist")
     ap.add_argument("--console", choices=("disable", "hide", "attach", "force"), default="disable",
                     help="Windows only: console window behaviour of the executable")
-    ap.add_argument("--qt-modules", default="", metavar="LIST",
-                    help="extra PyQt6 modules to bundle for the built-in Python, comma separated, e.g. "
-                         "QtMultimedia,QtSvg, or all (the terminal itself only needs QtCore, QtGui and QtWidgets; "
-                         "every module adds size - QtMultimedia adds ~30-60 MB)")
-    ap.add_argument("--bundle", default="", metavar="LIST",
-                    help="Python packages to build into the binary so they work offline in the built-in Python: "
+    ap.add_argument("--qt-modules", default="all", metavar="LIST",
+                    help="PyQt6 modules to bundle for scripts run by the built-in Python: 'all' (default), a list such "
+                         "as QtMultimedia,QtSvg, or 'none' (the terminal itself only needs QtCore, QtGui, QtWidgets; "
+                         "every module adds size)")
+    ap.add_argument("--bundle", default="common", metavar="LIST",
+                    help="Python packages to build into the binary so they work offline in the built-in Python (default: common; 'none' = no packages): "
                          "presets 'light' (requests, PyYAML, dateutil, click, rich, tqdm, ...) and 'common' (light + "
                          "Pillow + numpy), and/or package names, e.g. light,pandas. They must be installed here "
                          "(--install does that). Everything else is fetched on demand at run time.")
     ap.add_argument("--jobs", type=int, default=0, help="Nuitka: parallel C compiler jobs (default: all cores)")
-    ap.add_argument("--install", action="store_true", help="pip-install missing build requirements (and optional extras)")
+    ap.add_argument("--install", action=argparse.BooleanOptionalAction, default=True,
+                    help="pip-install missing build requirements, bundle packages and optional extras (default; --no-install to only report them)")
     ap.add_argument("--no-cache", action="store_true", help="Nuitka onefile: unpack to a temp folder on every start")
     ap.add_argument("--clean", action="store_true", help="delete the build folder first")
     ap.add_argument("--dry-run", action="store_true", help="only print what would be run")

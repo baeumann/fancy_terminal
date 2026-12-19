@@ -61,10 +61,8 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then QT_MODULES="$IN_QT"; BUNDLE="$IN_BUNDLE"
           else QT_MODULES=all; BUNDLE=common; fi
           echo "QT_MODULES=$QT_MODULES" >> "$GITHUB_ENV"
-          args=(--install)
-          [ -n "$QT_MODULES" ] && args+=(--qt-modules "$QT_MODULES")
-          [ -n "$BUNDLE" ]     && args+=(--bundle "$BUNDLE")
-          python build.py "${args[@]}"
+          # build.py installs what it needs by itself; an empty form field means "none"
+          python build.py --qt-modules "${QT_MODULES:-none}" --bundle "${BUNDLE:-none}"
 
       # ── smoke test: start the built binary in Python mode and run a script through it ──
       - name: Smoke test (Linux)
@@ -75,7 +73,7 @@ jobs:
         run: |
           exe=$(ls dist/linux-*/fancy_terminal)
           "$exe" --fancy-py -c "import sys, sqlite3, json; print('built-in python', sys.version.split()[0])"
-          [ -z "$QT_MODULES" ] || "$exe" --fancy-py -c "import PyQt6.QtSvg, PyQt6.QtNetwork; print('qt ok')"
+          [ -z "$QT_MODULES" ] || [ "$QT_MODULES" = none ] || "$exe" --fancy-py -c "import PyQt6.QtSvg, PyQt6.QtNetwork; print('qt ok')"
 
       - name: Smoke test (macOS)
         if: runner.os == 'macOS'

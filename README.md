@@ -331,7 +331,8 @@ The ripple is rendered at 1/2 resolution into a `QImage` and upscaled with `Smoo
 
 ```bash
 python build.py                    # for the OS you are on (Nuitka; PyInstaller if Nuitka isn't installed)
-python build.py --install          # pip-installs what the build needs first
+python build.py --no-install       # don't pip-install missing build requirements (the default is to install them)
+python build.py --qt-modules none --bundle none   # a slim build: only what the terminal itself needs
 python build.py linux              # name the target: windows | macos | linux
 python build.py --compiler pyinstaller
 python build.py --mode folder      # a folder instead of one file: no unpacking at start
@@ -340,7 +341,7 @@ python build.py --dry-run windows  # just print the compiler commands
 
 Nuitka and PyInstaller **cannot cross-compile**: build for Windows on Windows, for macOS on a Mac, for Linux on Linux (on a CI service: one job each on `windows-latest`, `macos-latest`, `ubuntu-latest`). The result lands in `dist/<target>-<arch>/`, e.g. `dist/windows-x86_64/fancy_terminal.exe`, `dist/macos-arm64/fancy_terminal.app`, `dist/linux-x86_64/fancy_terminal`.
 
-Options worth knowing: `--qt-modules QtMultimedia,QtSvg` or `--qt-modules all` (bundle PyQt6 modules so scripts run by the built-in Python can import them; Linux measurements: Nuitka with `--qt-modules all --bundle common` gives a 114 MB binary, `--qt-modules all` alone about 70–85 MB; PyInstaller compresses less, all Qt modules alone are 117 MB there; `QtMultimedia` brings FFmpeg along), `--bundle light` / `--bundle common` / `--bundle light,pandas` (build ready-made Python packages into the binary so they work offline: `light` = requests, PyYAML, dateutil, click, rich, tqdm, jinja2, … and their dependencies; `common` adds Pillow and numpy; the packages must be installed on the build machine, `--install` does that; anything else is fetched on demand at run time), `--icon FILE` (default `fancy_icon.png` next to `build.py`; a PNG is converted to `.ico` / `.icns` when Pillow is installed), `--console hide` (Windows), `--no-cache`, `--clean`, `--jobs N`. `python build.py --help` lists all.
+**By default `build.py` bundles everything: all PyQt6 modules and the `common` package set**, and pip-installs whatever of it is missing on the build machine. Options worth knowing: `--qt-modules all` (default; or `QtMultimedia,QtSvg`, or `none`) (bundle PyQt6 modules so scripts run by the built-in Python can import them; Linux measurements: Nuitka with `--qt-modules all --bundle common` gives a 114 MB binary, `--qt-modules all` alone about 70–85 MB; PyInstaller compresses less, all Qt modules alone are 117 MB there; `QtMultimedia` brings FFmpeg along), `--bundle common` (default) / `light` / `light,pandas` / `none` (build ready-made Python packages into the binary so they work offline: `light` = requests, PyYAML, dateutil, click, rich, tqdm, jinja2, … and their dependencies; `common` adds Pillow and numpy; the packages must be installed on the build machine, which `build.py` does itself; anything else is fetched on demand at run time), `--icon FILE` (default `fancy_icon.png` next to `build.py`; a PNG is converted to `.ico` / `.icns` when Pillow is installed), `--console hide` (Windows), `--no-cache`, `--clean`, `--jobs N`. `python build.py --help` lists all.
 
 Machine needs: Linux — a C compiler (`gcc`); macOS — Xcode command line tools (`xcode-select --install`); Windows — nothing (Nuitka offers to fetch a compiler).
 
