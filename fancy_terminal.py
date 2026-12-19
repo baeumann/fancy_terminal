@@ -1,6 +1,307 @@
 import sys, os, subprocess, math, traceback, re, time, shutil, platform, getpass, ctypes
 import glob, datetime, fnmatch, warnings, stat, codecs, signal, threading
+import builtins, types, tempfile, atexit, shlex
 warnings.filterwarnings("ignore", message=r".*sipPyTypeDict.*")
+
+
+# ─────────────────────────────────────────────────────────────
+#  Built-in Python runtime
+#
+#  A compiled build has no interpreter on the host, so the binary doubles
+#  as one:  `fancy_terminal --fancy-py script.py args`  behaves like
+#  `python script.py args`.  The terminal puts python / python3 / py shims on
+#  its PATH that call it, so `python x.py`, pipes, `&&`, `.bat` files etc.
+#  just work.  Run from source (plain `python fancy_terminal.py`) none of this
+#  is used for the shell: the host's own Python is.
+#
+#  This block is pure stdlib and runs BEFORE this file imports PyQt6, so starting a
+#  script never builds the GUI.
+# ─────────────────────────────────────────────────────────────
+FROZEN      = bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
+RUNNER_FLAG = "--fancy-py"         # <binary> --fancy-py script.py [args]   ==   python script.py [args]
+RUNNER_ENV  = "FANCY_PY_RUNNER"    # set inside the runner: whatever it starts via sys.executable is python too
+
+
+def _bundle_hints():
+    """Never called.  Compilers only pack what they can see being imported, so this lists the
+    standard library for scripts run by the built-in Python.
+    Something missing?  Add it here, or build with --include-package=NAME (Nuitka)
+    / --hidden-import NAME (PyInstaller)."""
+    import abc, argparse, array, ast, asyncio, base64, binascii, bisect, bz2, calendar, cmd, code
+    import codeop, collections.abc, colorsys, concurrent.futures, configparser, contextlib
+    import contextvars, copy, copyreg, csv, dataclasses, datetime, decimal, difflib, dis, enum
+    import errno, fileinput, fnmatch, fractions, ftplib, functools, getopt, getpass, gettext, glob
+    import graphlib, gzip, hashlib, heapq, hmac, html.entities, html.parser, http.client
+    import http.cookiejar, http.cookies, http.server, imaplib, importlib.metadata
+    import importlib.resources, importlib.util, inspect, io, ipaddress, itertools, json, json.tool
+    import keyword, linecache, locale, logging.config, logging.handlers, lzma, math, mimetypes
+    import multiprocessing, multiprocessing.pool, numbers, operator, optparse, pathlib, pickle
+    import pkgutil, platform, poplib, pprint, queue, random, reprlib, runpy, sched, secrets, select
+    import selectors, shlex, shutil, signal, smtplib, socket, socketserver, sqlite3, ssl, stat
+    import statistics, string, struct, subprocess, sysconfig, tarfile, tempfile, textwrap, threading
+    import time, timeit, token, tokenize, traceback, tracemalloc, types, typing, unicodedata
+    import unittest, unittest.mock, urllib.error, urllib.parse, urllib.request, urllib.robotparser
+    import uuid, warnings, weakref, webbrowser, wsgiref.simple_server, xml.dom.minidom
+    import xml.etree.ElementTree, xml.sax, xmlrpc.client, xmlrpc.server, zipfile, zlib, zoneinfo
+    import email.header, email.message, email.mime.multipart, email.mime.text, email.parser, email.utils
+    try: import tomllib                                          # 3.11+
+    except ImportError: pass
+    try: import msvcrt, winreg, ctypes.wintypes                  # Windows only
+    except ImportError: pass
+    try: import fcntl, termios, tty, pty, pwd, grp, resource     # POSIX only
+    except ImportError: pass
+
+
+def _self_exe():
+    """What to re-launch: the built binary, or the interpreter that runs the source.
+    sys.executable is not always usable: a Nuitka onefile build reports a made-up path inside its unpack
+    folder, while sys._base_executable / sys.orig_argv[0] still name the real file."""
+    orig = getattr(sys, "orig_argv", None) or [None]
+    for c in (sys.executable, getattr(sys, "_base_executable", None), orig[0], sys.argv[0]):
+        if not c:
+            continue
+        if not os.path.dirname(c):                       # a bare name typed in a shell
+            c = shutil.which(c) or c
+        if os.path.isfile(c):
+            return os.path.abspath(c)
+    return os.path.abspath(sys.argv[0])
+
+
+def _py_lib_dirs():
+    """Where scripts may find extra pure-Python packages: <folder of the binary>/pylibs and ~/.fancy_terminal/pylibs."""
+    base = getattr(globals().get("__compiled__"), "containing_dir", None)    # Nuitka (also in onefile)
+    if not base:
+        base = os.path.dirname(os.path.realpath(_self_exe()))
+    return [os.path.join(base, "pylibs"), os.path.join(os.path.expanduser("~"), ".fancy_terminal", "pylibs")]
+
+
+class _Exiter:                          # `exit()` / `quit()` normally come from the site module, which builds lack
+    def __init__(self, name): self.name = name
+    def __repr__(self): return "Use %s() or Ctrl+D (EOF) to exit" % self.name
+    def __call__(self, code=None): raise SystemExit(code)
+
+
+_PY_USAGE = (
+    "usage: python [-u] [-B] [-c CMD | -m MODULE | SCRIPT | -] [ARGS...]\n"
+    "Built-in Python %s of Fancy Terminal (a subset of the python command line).\n"
+    "  SCRIPT      run a .py file (or a folder / .zip with __main__.py)\n"
+    "  -c CMD      run a program from a string\n"
+    "  -m MODULE   run a module (found on disk: current folder, pylibs)\n"
+    "  -           read the program from stdin until EOF (Ctrl+D)\n"
+    "  (nothing)   interactive prompt\n" % platform.python_version())
+
+
+def _py_fix_stdio():
+    """Windowed builds can start without stdio objects, and the terminal reads UTF-8."""
+    for name, fd, mode in (("stdin", 0, "r"), ("stdout", 1, "w"), ("stderr", 2, "w")):
+        s = getattr(sys, name, None)
+        if s is None:
+            try:
+                s = open(fd, mode, encoding="utf-8", errors="replace", closefd=False,
+                         buffering=-1 if mode == "r" else 1)
+            except OSError:
+                s = open(os.devnull, mode)
+            setattr(sys, name, s); setattr(sys, "__%s__" % name, s)
+        try:
+            if name == "stdin": s.reconfigure(encoding="utf-8", errors="replace")
+            else:               s.reconfigure(encoding="utf-8", errors="replace", write_through=True)
+        except Exception:
+            pass
+
+
+def _py_parse(argv):
+    """-> (mode, target, rest) with mode in file|cmd|module|stdin|repl, or an int (exit code, already reported)."""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            i += 1
+            return ("file", argv[i], argv[i + 1:]) if i < len(argv) else ("repl", None, [])
+        if a == "-":
+            return "stdin", "-", argv[i + 1:]
+        if not a.startswith("-"):
+            return "file", a, argv[i + 1:]
+        if a in ("-V", "-VV", "--version"):
+            sys.stdout.write("Python %s\n" % platform.python_version()); return 0
+        if a in ("-h", "-?", "--help"):
+            sys.stdout.write(_PY_USAGE); return 0
+        if a.startswith("--"):
+            sys.stderr.write("Unknown option: %s\n%s" % (a, _PY_USAGE)); return 2
+        j = 1
+        while j < len(a):                                  # clusters like -uB, -Wignore, -cCODE
+            ch = a[j]
+            if ch in "cm":
+                val = a[j + 1:]
+                if not val:
+                    i += 1
+                    if i >= len(argv):
+                        sys.stderr.write("Argument expected for the -%s option\n" % ch); return 2
+                    val = argv[i]
+                return ("cmd" if ch == "c" else "module"), val, argv[i + 1:]
+            if ch in "WXQ":                                # takes a value; accepted and ignored
+                if j + 1 >= len(a): i += 1
+                break
+            if ch not in "uBEsSIOqRvbdi":                  # harmless flags are accepted and ignored
+                sys.stderr.write("Unknown option: -%s\n%s" % (ch, _PY_USAGE)); return 2
+            j += 1
+        i += 1
+    return "repl", None, []
+
+
+def _py_guard(fn, skip):
+    """Run fn() like the interpreter would: SystemExit -> exit code, traceback without our own frames."""
+    try:
+        fn()
+        return 0
+    except SystemExit as e:
+        c = e.code
+        if c is None: return 0
+        if isinstance(c, int): return c
+        sys.stderr.write("%s\n" % (c,)); return 1
+    except KeyboardInterrupt:
+        sys.stderr.write("\nKeyboardInterrupt\n"); return 130
+    except BaseException as e:
+        tb = e.__traceback__
+        for _ in range(skip):
+            if tb is not None and tb.tb_next is not None:
+                tb = tb.tb_next
+        traceback.print_exception(type(e), e, tb)
+        if isinstance(e, ModuleNotFoundError) and e.name:
+            sys.stderr.write("hint: '%s' is not part of the built-in Python. Pure-Python packages can be "
+                             "dropped into %s\n" % (e.name.split(".")[0], _py_lib_dirs()[0]))
+        return 1
+
+
+def _py_run_module(target):
+    """python -m target.  A module that a compiler turned into machine code has no code to run again."""
+    import runpy, importlib, importlib.util
+    name = target
+    try:
+        spec = importlib.util.find_spec(name)
+        if spec is not None and spec.submodule_search_locations is not None:     # a package runs its __main__
+            name = target + ".__main__"
+            spec = importlib.util.find_spec(name)
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.loader is not None and not hasattr(spec.loader, "get_code"):
+        mod = importlib.import_module(name)              # (importing a compiled __main__ already runs it)
+        if name != target:
+            return
+        main = getattr(mod, "main", None)
+        if callable(main):
+            sys.argv[0] = getattr(mod, "__file__", None) or target
+            r = main()
+            raise SystemExit(r if isinstance(r, int) else 0)
+        raise SystemExit("python: can't run '%s' with -m: this build has it compiled in, so it can't be started "
+                         "like a script. Import it from a script or `python -c` instead." % target)
+    runpy._run_module_as_main(target, alter_argv=True)
+
+
+def _py_main_module(path=None):
+    m = types.ModuleType("__main__")
+    m.__builtins__, m.__spec__, m.__cached__ = builtins, None, None
+    if path: m.__file__ = os.path.abspath(path)
+    sys.modules["__main__"] = m
+    return m
+
+
+def _py_cli(argv):
+    """The `python` command line.  Returns the exit code."""
+    os.environ[RUNNER_ENV] = "1"
+    sys.executable = _self_exe()           # so scripts can start Python again with sys.executable
+    _py_fix_stdio()
+    for n in ("exit", "quit"):
+        if not hasattr(builtins, n): setattr(builtins, n, _Exiter(n))
+    argv = list(argv)
+    if argv and argv[0] == "--launcher":               # started as `py`: drop its -3 / -3.12 version selector
+        argv.pop(0)
+        while argv and re.fullmatch(r"-(\d(\.\d+)?(-\d+)?|V:\S+)", argv[0]):
+            argv.pop(0)
+    parsed = _py_parse(argv)
+    if isinstance(parsed, int):
+        return parsed
+    mode, target, rest = parsed
+
+    launcher_main = sys.modules.get("__main__")        # stays referenced while the script owns __main__
+    extra = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    extra += [d for d in _py_lib_dirs() if os.path.isdir(d)]
+
+    def set_path(first):
+        sys.path[:0] = [first] + extra
+
+    if mode == "module":
+        if target.split(".")[0] in ("pip", "ensurepip", "venv"):
+            sys.stderr.write("python: the built-in Python has no pip. Put pure-Python packages into %s "
+                             "(e.g. `pip install --target pylibs PKG` on a machine that has Python).\n"
+                             % _py_lib_dirs()[0])
+            return 1
+        set_path(os.getcwd()); sys.argv = [target] + rest
+        return _py_guard(lambda: _py_run_module(target), 2)
+
+    if mode == "repl":
+        import code
+        set_path(""); sys.argv = [""]
+        m = _py_main_module()
+        banner = "Python %s (Fancy Terminal built-in) on %s\nCtrl+D exits." % (platform.python_version(), sys.platform)
+        return _py_guard(lambda: code.interact(banner=banner, local=m.__dict__, exitmsg=""), 2)
+
+    if mode == "cmd":
+        set_path(""); sys.argv = ["-c"] + rest
+        path, src = "<string>", target
+    elif mode == "stdin":
+        set_path(""); sys.argv = ["-"] + rest
+        path, src = "<stdin>", sys.stdin.read()
+    else:
+        path = target
+        if os.path.isdir(path) or path.lower().endswith((".zip", ".pyz")):
+            import runpy
+            sys.argv = [path] + rest
+            return _py_guard(lambda: runpy.run_path(path, run_name="__main__"), 2)
+        try:
+            with open(path, "rb") as fh:
+                src = fh.read()
+        except OSError as e:
+            sys.stderr.write("python: can't open file %r: [Errno %s] %s\n"
+                             % (os.path.abspath(path), e.errno, e.strerror)); return 2
+        set_path(os.path.dirname(os.path.realpath(path))); sys.argv = [path] + rest
+    try:
+        code_obj = compile(src, path, "exec", dont_inherit=True)
+    except (SyntaxError, ValueError) as e:
+        traceback.print_exception(type(e), e, None); return 1
+    m = _py_main_module(path if mode == "file" else None)
+    return _py_guard(lambda: exec(code_obj, m.__dict__), 2)
+
+
+def _mp_child(argv):
+    """Entry of a multiprocessing 'spawn' child:  <binary> --multiprocessing-fork key=value ..."""
+    import multiprocessing.spawn as sp
+    sys.argv = list(argv)                 # spawn_main checks it (Nuitka had scrubbed it)
+    kwds = {}
+    for a in argv[2:]:
+        k, _, v = a.partition("=")
+        kwds[k] = None if v == "None" else int(v)
+    stock = getattr(sp, "__nuitka_original_fixup_main_from_path", None)
+    if stock:        # Nuitka points __main__ at this program; the real main module is the script that was run
+        sp._fixup_main_from_path = stock
+    sp.spawn_main(**kwds)
+    sys.exit()
+
+
+def _early_dispatch():
+    """Python mode must be decided before anything Qt-related happens."""
+    args = sys.argv[1:]
+    hidden = getattr(builtins, "__nuitka_original_args", None)        # Nuitka moves multiprocessing's arguments here
+    if FROZEN and (hidden or sys.argv)[1:2] == ["--multiprocessing-fork"]:
+        _mp_child(list(hidden or sys.argv))
+    if args and args[0] == RUNNER_FLAG:
+        sys.exit(_py_cli(args[1:]))
+    if FROZEN and os.environ.get(RUNNER_ENV) == "1":                 # sys.executable called from a script
+        sys.exit(_py_cli(args))
+
+
+if __name__ in ("__main__", "__parents_main__"):      # Nuitka starts multiprocessing children as __parents_main__
+    _early_dispatch()
+
 from collections import deque
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout,
@@ -815,7 +1116,8 @@ class FancyTerminal(QWidget):
         self._cwd = os.getcwd()
         self._prev_cwd = None
         self._aliases = {'ll': 'ls -la', 'la': 'ls -a', 'l': 'ls'}
-        self._env = dict(os.environ)
+        self._py_label = self._setup_python_shims()      # python / python3 / py on PATH — before the env is copied
+        self._env = self._host_env()
         # children are piped, not a tty: ask them to flush immediately, speak UTF-8 and keep colours
         for k, v in (("PYTHONUNBUFFERED", "1"), ("PYTHONUTF8", "1"), ("PYTHONIOENCODING", "utf-8"),
                      ("FORCE_COLOR", "1"), ("CLICOLOR_FORCE", "1"), ("PY_COLORS", "1")):
@@ -978,6 +1280,90 @@ class FancyTerminal(QWidget):
         if p == home: p = "~"
         elif p.startswith(home + os.sep): p = "~" + p[len(home):]
         return p.replace(os.sep, "/")
+
+    # --- Python: built-in runtime vs. the host's ---
+    @staticmethod
+    def _host_env():
+        """Environment for child processes.  A PyInstaller build points LD_LIBRARY_PATH / DYLD_LIBRARY_PATH at
+        its own bundled libraries; programs of the host (a real python, git, ...) must not see them."""
+        env = dict(os.environ)
+        if FROZEN:
+            for k in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+                if k + "_ORIG" in env:
+                    if env[k + "_ORIG"]: env[k] = env[k + "_ORIG"]
+                    else: env.pop(k, None)
+        return env
+
+    def _host_python_version(self, path):
+        """(major, minor, micro) of a real interpreter on the host, None if there is none.
+        The Windows Store 'python.exe' is only a stub that opens the Store, so it is never run."""
+        if not path or "WindowsApps" in path:
+            return None
+        try:
+            r = subprocess.run([path, "-c", "import sys; print('%d.%d.%d' % sys.version_info[:3])"],
+                               capture_output=True, text=True, timeout=4, env=self._host_env(),
+                               stdin=subprocess.DEVNULL,
+                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            return tuple(int(x) for x in r.stdout.strip().split(".")) if r.returncode == 0 else None
+        except Exception:
+            return None
+
+    def _setup_python_shims(self):
+        """Make `python`, `python3` and `py` work inside the terminal.  Returns the banner text for the version.
+
+        Built binary: the built-in Python answers (this executable in Python mode) — unless the host has
+                      a STRICTLY newer Python under that name, then the host's one is left alone.
+                      Same or older host Python: the built-in one wins, so a script behaves the same everywhere.
+        From source:  the host's Python is used; only names the host lacks point at the interpreter running us.
+        """
+        win = os.name == "nt"
+        names = ("python", "python3", "pythonw", "py") if win else ("python", "python3")
+        mine = tuple(sys.version_info[:3])
+        ver = lambda t: ".".join(str(x) for x in t)
+        label = ver(mine)
+        paths = {n: shutil.which(n) for n in names}
+        if FROZEN:
+            base = [_self_exe(), RUNNER_FLAG]
+            host = {n: self._host_python_version(paths[n]) for n in names if n != "pythonw"}
+            host["pythonw"] = host.get("python")                  # pythonw follows python
+            use = [n for n in names if host[n] is None or host[n] <= mine]
+            ref = next((n for n in ("python", "python3") if host[n]), None)       # first real host python
+            if ref and ref not in use:
+                label = "%s · host (newer than built-in %s)" % (ver(host[ref]), ver(mine))
+            elif ref:
+                label = "%s · built-in (host has %s)" % (ver(mine), ver(host[ref]))
+            else:
+                label = "%s · built-in" % ver(mine)
+        else:
+            base = [sys.executable]
+            use = [n for n in names if not paths[n] or "WindowsApps" in paths[n]]
+        if not use or not base[0]:
+            return label
+        try:
+            d = tempfile.mkdtemp(prefix="fancy_term_bin_")
+            atexit.register(shutil.rmtree, d, True)
+            for n in use:
+                argv = base + (["--launcher"] if FROZEN and n == "py" else [])
+                if win:
+                    with open(os.path.join(d, n + ".cmd"), "w", newline="") as fh:
+                        fh.write('@echo off\r\n"%s"%s %%*\r\nexit /b %%errorlevel%%\r\n'
+                                 % (argv[0], "".join(" " + a for a in argv[1:])))
+                else:
+                    p = os.path.join(d, n)
+                    with open(p, "w") as fh:
+                        fh.write('#!/bin/sh\nexec %s "$@"\n' % " ".join(shlex.quote(a) for a in argv))
+                    os.chmod(p, 0o755)
+            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+        except Exception:
+            pass
+        return label
+
+    def _py_script_cmd(self, text):
+        """`script.py args` -> `python script.py args` (no file association or exec bit needed)."""
+        args = self._split_args(text)
+        if args and args[0].lower().endswith((".py", ".pyw")) and os.path.isfile(self._resolve_path(args[0])):
+            return "python " + text
+        return text
 
     # --- history ---
     def _load_history(self):
@@ -1212,7 +1598,7 @@ class FancyTerminal(QWidget):
 
         self.tw.write(f"{self._greeting()}, {user}.\n\n", color="#00d9c8")
         self.tw.write(f"  {'system':<9} {sysname} · {arch}\n", color="#8fa8bc")
-        self.tw.write(f"  {'python':<9} {pyver}\n", color="#8fa8bc")
+        self.tw.write(f"  {'python':<9} {getattr(self, '_py_label', pyver)}\n", color="#8fa8bc")
         self.tw.write(f"  {'host':<9} {host}\n", color="#8fa8bc")
         self.tw.write(f"  {'cwd':<9} {cwd_disp}\n", color="#8fa8bc")
         self.tw.write("\n", color="#6f8898")
@@ -1596,6 +1982,7 @@ class FancyTerminal(QWidget):
         first = text.split()[0] if text.split() else ''
         if first not in self.KNOWN_CMDS and first in self._aliases:
             text = self._aliases[first] + text[len(first):]
+        text = self._py_script_cmd(text)
 
         self.input.clear()
         self._remember(raw_cmd)
@@ -1619,6 +2006,10 @@ class FancyTerminal(QWidget):
                 "  head [-n N]  tail [-n N]  wc [-l]  grep PATTERN FILE...\n"
                 "  find [DIR] PATTERN  ·  tree [-L N] [DIR]\n"
                 "Wildcards:   ls *.py   cat *.txt\n"
+                "\n"
+                "Python:  python script.py [args]  ·  python -c CODE  ·  python -m MOD  ·  python (prompt)\n"
+                "         py / python3 work too, and a bare 'script.py' runs it. A built binary carries its own\n"
+                "         Python (a newer one on the host wins). Extra pure-Python packages: <binary dir>/pylibs\n"
                 "\n"
                 "Keys:  Tab complete · → accept suggestion · ↑↓ history (matches what you typed)\n"
                 "       Ctrl+R search · Ctrl+C copy / stop · Ctrl+D EOF / exit · Ctrl+L clear\n"

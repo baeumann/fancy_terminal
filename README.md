@@ -34,6 +34,8 @@ A frameless, neon-styled desktop terminal for Windows (works on macOS/Linux too)
 - **Path convenience** — `cd` accepts quotes, mixed slashes, `~`, and shortcuts `..`, `...`, `~`, `-`.
 - **Ctrl+C** interrupts a running command without closing the app.
 - **Exit-code + duration** footer after every shell command (`[exit 0] · 0.34s`).
+- **Runs Python scripts anywhere** — `python`, `python3`, `py` and a bare `script.py` work in the terminal. The compiled binary carries its own Python, so no Python install is needed on the machine (a newer Python on the machine is used instead). See [Running Python scripts](#running-python-scripts).
+- **Build script** — `python build.py` builds the binary for Windows, macOS or Linux (Nuitka or PyInstaller).
 
 ---
 
@@ -41,6 +43,8 @@ A frameless, neon-styled desktop terminal for Windows (works on macOS/Linux too)
 
 - **Python 3.9+**
 - **PyQt6**
+
+These are only needed to run the `.py` or to build it. The compiled binary needs nothing installed.
 
 Optional (for live CPU / GPU / RAM stats in the startup banner):
 
@@ -136,6 +140,45 @@ fancy_terminal.py:42:# TODO: add PTY support
 | Drag title bar | Move window |
 | Drag window edge | Resize (invisible ~16 px grab zone) |
 | Double-click title bar | Toggle maximize |
+
+---
+
+## Running Python scripts
+
+`python`, `python3` and `py` work inside the terminal, and so does typing a script on its own:
+
+```
+λ python tool.py --verbose
+λ py -3 tool.py                       # the -3 / -3.12 version selector is accepted and ignored
+λ tool.py                             # same as: python tool.py   (no file association / exec bit needed)
+λ python -c "print(2**100)"
+λ python -m http.server 8000
+λ python                              # interactive prompt: Enter sends a line, Ctrl+D leaves
+λ cat data.txt | python filter.py > out.txt     # pipes, redirects, && go through the normal shell
+```
+
+`input()` works (Enter sends the line to the script), `Ctrl+C` stops it, exit codes and tracebacks look like the real thing.
+
+### Which Python answers
+
+| How you run Fancy Terminal | `python` is … |
+|---|---|
+| from source (`python fancy_terminal.py`) | the Python of the machine. A name the machine lacks (e.g. `python` on a distro that only has `python3`, or the Windows Store stub) points at the interpreter running the terminal. |
+| compiled, machine has no Python | the **built-in** Python: the binary itself in Python mode. |
+| compiled, machine has the same or an older Python | the **built-in** one, so a script behaves the same everywhere. |
+| compiled, machine has a **newer** Python | the **machine's** Python. `python`, `python3` and `py` are each decided by their own version. |
+
+The startup banner says which one you get, e.g. `3.13.1 · host (newer than built-in 3.12.4)` or `3.12.4 · built-in (host has 3.11.9)`.
+
+### The built-in Python
+
+- The standard library is bundled as far as the build could see it. The list lives in `_bundle_hints()` in `fancy_terminal.py` (json, re, sqlite3, ssl, asyncio, http, urllib, xml, email, unittest, multiprocessing …). Missing a module? Add it there, or build with `--include-package=NAME` (Nuitka) / `--hidden-import NAME` (PyInstaller).
+- **No pip, no venv, no tkinter.** For third-party packages that are pure Python, copy them into a `pylibs` folder next to the binary or into `~/.fancy_terminal/pylibs` (on a machine that has Python: `pip install --target pylibs requests`). `PYTHONPATH` (`export PYTHONPATH=…`) works as well. A script that hits a missing module prints a hint with the folder.
+- Packages with compiled parts (numpy, …) have to be built for the exact Python of the binary, so they are not an option. Use a newer Python on the machine for those.
+- A script that starts Python again should use `sys.executable` (that works, also with `multiprocessing`). `subprocess.run(["python", …])` finds the built-in Python on Linux/macOS; on Windows only with `shell=True`, because there the `python` helper is a `.cmd` file.
+- Windows: a `.bat` file that runs `python x.py` has to write `call python x.py`, or the batch file ends after that line.
+- `python -m MODULE` works for modules found on disk (current folder, `pylibs`). Standard-library modules run with `-m` in PyInstaller builds; Nuitka compiles them and keeps no source to re-run, so there `-m` only works for those that have a `main()` function (e.g. `json.tool`), and `python -m http.server` is not available (use `python -c` with the module instead).
+- Every `python …` starts the binary once more. With `build.py` and Nuitka the binary unpacks into a cache folder once, so these starts are quick; `--mode folder` avoids unpacking altogether.
 
 ---
 
@@ -237,7 +280,7 @@ self._aliases = {
 
 ## Known limitations
 
-- **No PTY** — interactive programs (`python` REPL, `ssh`, `vim`, `top`, `nano`, password prompts) don't work. The app runs each command through `subprocess.Popen(shell=True)` without a pseudo-terminal, so child processes see a pipe, not a TTY. `QTermWidget` or a `pyte` + `pywinpty` stack would be the upgrade path.
+- **No PTY** — full-screen and TTY-only programs (`ssh`, `vim`, `top`, `nano`, password prompts) don't work. The app runs each command through `subprocess.Popen(shell=True)` without a pseudo-terminal, so child processes see a pipe, not a TTY. Line-based programs do work (Enter feeds stdin), including the `python` prompt — without arrow-key line editing or history. `QTermWidget` or a `pyte` + `pywinpty` stack would be the upgrade path.
 - **Single command at a time** — while a command is running, sending another queues it. `Ctrl+C` interrupts.
 - **Windows-only for GPU fallback** — the `Get-Counter` PowerShell probe is Windows-specific. On Linux/macOS the code relies on `gputil`/`pynvml`.
 - **No scrollback cap** — very long outputs (millions of lines) will grow memory. Wrap the typewriter in a ring buffer if you need to cap it.
@@ -258,8 +301,46 @@ A single file, ~1200 lines. Highlights:
 | `ShellWorker` (QThread) | Runs commands without blocking the UI, supports kill |
 | `SmoothBar` / `ProgressGroup` | Bottom horizontal progress bars |
 | `parse_ansi` | SGR → hex color conversion, strips other escapes |
+| `_py_cli` / `_early_dispatch` | The built-in `python`: runs before PyQt6 is imported when the binary is started as `<binary> --fancy-py …` |
+| `_setup_python_shims` | Puts `python` / `python3` / `py` helpers on the terminal's PATH and decides built-in vs. the machine's Python |
+| `build.py` | Builds the binary for the current OS with Nuitka or PyInstaller |
 
 The ripple is rendered at 1/2 resolution into a `QImage` and upscaled with `SmoothPixmapTransform`, so it stays soft at any window size and cheap to paint.
+
+---
+
+## Building
+
+```bash
+python build.py                    # for the OS you are on (Nuitka; PyInstaller if Nuitka isn't installed)
+python build.py --install          # pip-installs what the build needs first
+python build.py linux              # name the target: windows | macos | linux
+python build.py --compiler pyinstaller
+python build.py --mode folder      # a folder instead of one file: no unpacking at start
+python build.py --dry-run windows  # just print the compiler commands
+```
+
+Nuitka and PyInstaller **cannot cross-compile**: build for Windows on Windows, for macOS on a Mac, for Linux on Linux (on a CI service: one job each on `windows-latest`, `macos-latest`, `ubuntu-latest`). The result lands in `dist/<target>-<arch>/`, e.g. `dist/windows-x86_64/fancy_terminal.exe`, `dist/macos-arm64/fancy_terminal.app`, `dist/linux-x86_64/fancy_terminal`.
+
+Options worth knowing: `--icon FILE` (default `fancy_icon.png` next to `build.py`; a PNG is converted to `.ico` / `.icns` when Pillow is installed), `--console hide` (Windows), `--no-cache`, `--clean`, `--jobs N`. `python build.py --help` lists all.
+
+Machine needs: Linux — a C compiler (`gcc`); macOS — Xcode command line tools (`xcode-select --install`); Windows — nothing (Nuitka offers to fetch a compiler).
+
+The first Nuitka build compiles part of the standard library into the binary and takes a while; later builds are faster.
+
+### By hand
+
+```bash
+# Nuitka (4.x; older versions: --standalone --onefile instead of --mode=onefile)
+python -m nuitka --mode=onefile --enable-plugin=pyqt6 --windows-console-mode=disable \
+       --no-deployment-flag=self-execution --noinclude-unittest-mode=allow --include-module=unittest.mock \
+       --include-data-files=fancy_icon.png=fancy_icon.png fancy_terminal.py
+
+# PyInstaller (use ':' instead of ';' in --add-data on macOS / Linux)
+pyinstaller --onefile --windowed --add-data "fancy_icon.png;." fancy_terminal.py
+```
+
+The standard library for the built-in Python is picked up from `_bundle_hints()` in `fancy_terminal.py`, so no extra flags are needed for it. `--no-deployment-flag=self-execution` is required with newer Nuitka: the built-in Python is the binary starting itself again, which Nuitka otherwise aborts. Don't combine `--nofollow-import-to=psutil` with `--include-package=psutil` (Nuitka then leaves psutil out and the banner shows `n/a` for CPU and RAM).
 
 ---
 
@@ -283,15 +364,3 @@ MIT — see [LICENSE](LICENSE).
 ## Credits
 
 Built with **PyQt6**. Inspired by iTerm2, Windows Terminal, and the pixel-grid aesthetic of early demoscene intros.
-
-
-Building instructions:
-python -m nuitka --standalone --onefile --windows-console-mode=disable --enable-plugin=pyqt6 --nofollow-import-to=psutil --include-package=psutil fancy_terminal.py
-
-or
-
-pyinstaller --onefile fancy_terminal.py
-
-with icon
-
-python -m nuitka --standalone --onefile --windows-console-mode=disable --windows-icon-from-ico=fancy_icon.png --include-data-file=fancy_icon.png=fancy_icon.png --enable-plugin=pyqt6 --nofollow-import-to=psutil --include-package=psutil fancy_terminal.py
