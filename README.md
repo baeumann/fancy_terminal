@@ -8,8 +8,10 @@ A frameless, neon-styled desktop terminal for Windows (works on macOS/Linux too)
   ╚  ╩ ╩╝╚╝╚═╝ ╩   ╩ ╚═╝╩╚═╩ ╩╩╝╚╝╩ ╩╩═╝
 ```
 
-<img width="743" height="516" alt="image" src="https://github.com/user-attachments/assets/bbad9f62-2e3d-470e-87d0-32ff08418655" />
-
+<!-- Replace with an actual screenshot: assets/screenshot.png -->
+<p align="center">
+  <img src="assets/screenshot.png" alt="fancy_terminal screenshot" width="820">
+</p>
 
 ---
 
@@ -32,7 +34,7 @@ A frameless, neon-styled desktop terminal for Windows (works on macOS/Linux too)
 - **Path convenience** — `cd` accepts quotes, mixed slashes, `~`, and shortcuts `..`, `...`, `~`, `-`.
 - **Ctrl+C** interrupts a running command without closing the app.
 - **Exit-code + duration** footer after every shell command (`[exit 0] · 0.34s`).
-- **Runs Python scripts anywhere** — `python`, `python3`, `py` and a bare `script.py` work in the terminal. The compiled binary carries its own Python, so no Python install is needed on the machine (a newer Python on the machine is used instead). See [Running Python scripts](#running-python-scripts).
+- **Runs Python scripts anywhere** — `python`, `python3`, `py` and a bare `script.py` work in the terminal. The compiled binary carries its own Python, so no Python install is needed on the machine (a newer Python on the machine is used instead; `pyruntime host` forces it). See [Running Python scripts](#running-python-scripts).
 - **Build script** — `python build.py` builds the binary for Windows, macOS or Linux (Nuitka or PyInstaller).
 
 ---
@@ -168,11 +170,28 @@ fancy_terminal.py:42:# TODO: add PTY support
 
 The startup banner says which one you get, e.g. `3.13.1 · host (newer than built-in 3.12.4)` or `3.12.4 · built-in (host has 3.11.9)`.
 
+### Choosing the Python: `pyruntime`
+
+The automatic choice favours "same result everywhere". If a script needs the packages installed on the machine (PyQt6, numpy, …), switch to the machine's Python:
+
+```
+pyruntime            show which one answers and which Pythons the machine has
+pyruntime host       python / python3 / py = the Python installed on this machine, with its packages
+pyruntime builtin    always the interpreter inside the app
+pyruntime auto       the rule from the table above (default)
+```
+
+The switch applies to everything started afterwards in this window. To start in a mode, set `FANCY_PYTHON=host` (or `builtin`) in the environment before launching. If a script fails with a missing module while the built-in Python answers although the machine has one, the terminal prints a hint to try `pyruntime host`. A script can also be started with the full path of an interpreter (`D:\Python\python.exe script.py`), which bypasses all of this.
+
+Third-party **Qt** is the usual case: the binary only bundles `QtCore`, `QtGui` and `QtWidgets`, which the terminal itself uses. A script that imports `PyQt6.QtMultimedia` & co. needs either `pyruntime host` or a build made with `--qt-modules` (see [Building](#building)).
+
 ### The built-in Python
 
 - The standard library is bundled as far as the build could see it. The list lives in `_bundle_hints()` in `fancy_terminal.py` (json, re, sqlite3, ssl, asyncio, http, urllib, xml, email, unittest, multiprocessing …). Missing a module? Add it there, or build with `--include-package=NAME` (Nuitka) / `--hidden-import NAME` (PyInstaller).
-- **No pip, no venv, no tkinter.** For third-party packages that are pure Python, copy them into a `pylibs` folder next to the binary or into `~/.fancy_terminal/pylibs` (on a machine that has Python: `pip install --target pylibs requests`). `PYTHONPATH` (`export PYTHONPATH=…`) works as well. A script that hits a missing module prints a hint with the folder.
-- Packages with compiled parts (numpy, …) have to be built for the exact Python of the binary, so they are not an option. Use a newer Python on the machine for those.
+- **Packages on demand.** The built-in Python has a small pip of its own: `pip install NAME` (or `python -m pip install NAME`) fetches the wheel from PyPI, checks PyPI's SHA-256, resolves the dependencies and unpacks into `~/.fancy_terminal/pylibs`. Pure-Python **and compiled** wheels work (numpy, Pillow, PyYAML, … were tried), as long as PyPI has a wheel for this Python and platform. `pip list`, `pip uninstall NAME` and `pip install -U NAME` work too. `pip` / `pip3` are only provided when the machine has none of its own (or after `pyruntime builtin`).
+- **Missing imports are offered automatically.** When a *script* imports a module that nothing provides, the terminal asks (`FANCY_AUTOINSTALL=ask`, default): it shows the PyPI project, newest version, number of releases and first upload date, and you answer `y`, `N` or `a` (always). The script then simply continues, no restart. `export FANCY_AUTOINSTALL=yes` installs without asking, `no` turns the whole thing off. Imports made by libraries themselves (optional extras such as `brotli` inside `requests`) are never fetched, and standard-library names never are. Typos are the risk with `yes`: a mistyped import name may exist on PyPI as somebody else's package, so look at the project line before saying `y`. Packages that only come as source (no wheel) can't be built; use `pyruntime host` for those.
+- **Qt:** a build made with `--qt-modules all` contains every PyQt6 module (QtMultimedia, QtSvg, QtNetwork, QtSql, …), so scripts that use them (a video player, say) run with no Python on the machine.
+- **No venv, no tkinter, no ensurepip.** A `pylibs` folder next to the binary or `~/.fancy_terminal/pylibs` is searched for packages, and so is `PYTHONPATH`. Packages dropped in by hand need to match the built-in Python's version when they have compiled parts.
 - A script that starts Python again should use `sys.executable` (that works, also with `multiprocessing`). `subprocess.run(["python", …])` finds the built-in Python on Linux/macOS; on Windows only with `shell=True`, because there the `python` helper is a `.cmd` file.
 - Windows: a `.bat` file that runs `python x.py` has to write `call python x.py`, or the batch file ends after that line.
 - `python -m MODULE` works for modules found on disk (current folder, `pylibs`). Standard-library modules run with `-m` in PyInstaller builds; Nuitka compiles them and keeps no source to re-run, so there `-m` only works for those that have a `main()` function (e.g. `json.tool`), and `python -m http.server` is not available (use `python -c` with the module instead).
@@ -192,6 +211,7 @@ The startup banner says which one you get, e.g. `3.13.1 · host (newer than buil
 | `alias name=value` | Define alias (e.g. `alias gs=git status`) |
 | `export K=V` | Set environment variable |
 | `unset K` | Remove environment variable |
+| `pyruntime [auto\|host\|builtin]` | Show / choose the Python behind `python`, `python3`, `py` |
 | `echo …` | Print arguments |
 | `demo` | Showcase the animated progress bars |
 | `clear` | Clear output |
@@ -320,7 +340,7 @@ python build.py --dry-run windows  # just print the compiler commands
 
 Nuitka and PyInstaller **cannot cross-compile**: build for Windows on Windows, for macOS on a Mac, for Linux on Linux (on a CI service: one job each on `windows-latest`, `macos-latest`, `ubuntu-latest`). The result lands in `dist/<target>-<arch>/`, e.g. `dist/windows-x86_64/fancy_terminal.exe`, `dist/macos-arm64/fancy_terminal.app`, `dist/linux-x86_64/fancy_terminal`.
 
-Options worth knowing: `--icon FILE` (default `fancy_icon.png` next to `build.py`; a PNG is converted to `.ico` / `.icns` when Pillow is installed), `--console hide` (Windows), `--no-cache`, `--clean`, `--jobs N`. `python build.py --help` lists all.
+Options worth knowing: `--qt-modules QtMultimedia,QtSvg` or `--qt-modules all` (bundle PyQt6 modules so scripts run by the built-in Python can import them; Linux measurements: Nuitka with `--qt-modules all --bundle common` gives a 114 MB binary, `--qt-modules all` alone about 70–85 MB; PyInstaller compresses less, all Qt modules alone are 117 MB there; `QtMultimedia` brings FFmpeg along), `--bundle light` / `--bundle common` / `--bundle light,pandas` (build ready-made Python packages into the binary so they work offline: `light` = requests, PyYAML, dateutil, click, rich, tqdm, jinja2, … and their dependencies; `common` adds Pillow and numpy; the packages must be installed on the build machine, `--install` does that; anything else is fetched on demand at run time), `--icon FILE` (default `fancy_icon.png` next to `build.py`; a PNG is converted to `.ico` / `.icns` when Pillow is installed), `--console hide` (Windows), `--no-cache`, `--clean`, `--jobs N`. `python build.py --help` lists all.
 
 Machine needs: Linux — a C compiler (`gcc`); macOS — Xcode command line tools (`xcode-select --install`); Windows — nothing (Nuitka offers to fetch a compiler).
 

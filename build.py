@@ -20,6 +20,7 @@ Result: dist/<target>-<arch>/   e.g. dist/windows-x86_64/fancy_terminal.exe
 The built program carries its own Python (so `python script.py` works inside it on machines
 without Python); see README.md.
 """
+import re
 import argparse, datetime, importlib, importlib.util, os, platform, shlex, shutil, subprocess, sys
 from pathlib import Path
 
@@ -80,6 +81,8 @@ def check_requirements(a, target, compiler, icon_is_png):
                          "Nuitka needs it on Linux"))
     else:
         reqs.append(("PyInstaller", lambda: have("PyInstaller"), "pyinstaller", True, "the packager"))
+    for d in bundle_dists(a):
+        reqs.append((d, lambda d=d: have(IMPORT_NAME.get(d, d.replace("-", "_"))), d, True, "bundled into the binary (--bundle)"))
     reqs.append(("psutil", lambda: have("psutil"), "psutil", False, "CPU / RAM bars in the startup banner"))
     if icon_is_png and target in ("windows", "macos"):
         reqs.append(("Pillow", lambda: have("PIL"), "Pillow", False,
@@ -158,6 +161,107 @@ def prepare_icon(icon, target, workdir, dry):
 # ─────────────────────────────────────────────────────────────
 #  Nuitka
 # ─────────────────────────────────────────────────────────────
+def qt_modules(a):
+    """--qt-modules 'QtMultimedia, svg' -> ['PyQt6.QtMultimedia', 'PyQt6.QtSvg'] (names checked)."""
+    out = []
+    for raw in a.qt_modules.replace(";", ",").split(","):
+        n = raw.strip()
+        if not n:
+            continue
+        if n.lower() == "all":                                          # every module of the installed PyQt6
+            try:
+                import PyQt6
+                found = sorted({f.name.split(".")[0] for d in PyQt6.__path__ for f in Path(d).iterdir()
+                                if f.name.startswith("Qt") and f.suffix in (".so", ".pyd")})
+            except Exception:
+                found = []
+            for m in found:
+                if "PyQt6." + m not in out:
+                    out.append("PyQt6." + m)
+            continue
+        n = n[len("PyQt6."):] if n.startswith("PyQt6.") else n
+        n = n if n.startswith("Qt") else "Qt" + n[:1].upper() + n[1:]
+        if not n.isidentifier():
+            die("not a PyQt6 module name: %r" % raw)
+        if "PyQt6." + n not in out:
+            out.append("PyQt6." + n)
+    return out
+
+
+BUNDLE_PRESETS = {
+    # small, popular, work offline in the built-in Python.  Anything else can be fetched at run time:
+    # `python -m pip install NAME` (or the prompt a script's missing import brings up).
+    "light": ["requests", "pyyaml", "python-dateutil", "six", "packaging", "attrs", "click", "colorama", "rich",
+              "tqdm", "typing-extensions", "jinja2", "pytz"],
+    "common": ["light", "pillow", "numpy"],
+}
+IMPORT_NAME = {"pyyaml": "yaml", "python-dateutil": "dateutil", "attrs": "attr", "pillow": "PIL",
+               "typing-extensions": "typing_extensions", "beautifulsoup4": "bs4", "scikit-learn": "sklearn",
+               "opencv-python": "cv2", "python-dotenv": "dotenv", "pyserial": "serial", "pycryptodome": "Crypto"}
+
+
+def bundle_dists(a):
+    """--bundle 'light,numpy' -> ['requests', ..., 'numpy'] (presets expanded, order kept, no duplicates)."""
+    out = []
+
+    def add(n):
+        n = n.strip().lower().replace("_", "-")
+        if not n:
+            return
+        if n in BUNDLE_PRESETS:
+            for m in BUNDLE_PRESETS[n]:
+                add(m)
+        elif n not in out:
+            out.append(n)
+    for raw in a.bundle.replace(";", ",").split(","):
+        add(raw)
+    return out
+
+
+def bundle_imports(dists):
+    """Import names to bundle: the packages themselves and everything they depend on (as far as installed)."""
+    names, seen, todo = [], set(), list(dists)
+    try:
+        import importlib.metadata as md
+        tops = md.packages_distributions()                       # import name -> [dist names]
+    except Exception:
+        md, tops = None, {}
+    by_dist = {}
+    for imp, ds in tops.items():
+        for d in ds:
+            by_dist.setdefault(re.sub(r"[-_.]+", "-", d).lower(), []).append(imp)
+    while todo:
+        d = re.sub(r"[-_.]+", "-", todo.pop(0)).lower()
+        if d in seen:
+            continue
+        seen.add(d)
+        imps = by_dist.get(d) or [IMPORT_NAME.get(d, d.replace("-", "_"))]
+        for i in imps:
+            if not i.startswith("_") and i not in names:
+                names.append(i)
+        if md:
+            try:
+                for r in md.requires(d) or []:
+                    if "extra ==" in r.replace("'", '"').replace('extra=="', 'extra == "'):
+                        continue
+                    m = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", r)
+                    if m:
+                        todo.append(m.group(1))
+            except Exception:
+                pass
+    return names
+
+
+# Big optional libraries that small packages merely *probe* for (tqdm -> numpy, urllib3 -> cryptography, ...).
+# A compiler follows such imports and drags tens of MB in; they are left out unless asked for with --bundle.
+HEAVY_OPTIONAL = ("numpy", "scipy", "pandas", "matplotlib", "cryptography", "OpenSSL", "IPython", "PIL", "pytest")
+
+
+def heavy_excluded(a):
+    wanted = set(bundle_imports(bundle_dists(a))) | {m.split(".")[1] for m in qt_modules(a)}
+    return [m for m in HEAVY_OPTIONAL if m not in wanted]
+
+
 def nuitka_help():
     try:
         return subprocess.run([sys.executable, "-m", "nuitka", "--help"], capture_output=True, text=True,
@@ -175,6 +279,14 @@ def nuitka_command(a, target, png, native, builddir, stamp):
     else:
         cmd += ["--standalone"] + ([] if folder else ["--onefile"])
     cmd += ["--enable-plugin=pyqt6", "--assume-yes-for-downloads", "--output-dir=" + str(builddir / "nuitka")]
+    cmd += ["--include-module=" + m for m in qt_modules(a)]            # e.g. PyQt6.QtMultimedia for scripts run by the built-in Python
+    cmd += ["--include-package=" + n for n in bundle_imports(bundle_dists(a))]
+    cmd += ["--nofollow-import-to=" + m for m in heavy_excluded(a)]
+    for m in bundle_imports(bundle_dists(a)):                           # test suites of big packages (numpy's alone take
+        if m in ("numpy", "PIL", "pandas", "scipy", "matplotlib"):      # many minutes); NOT e.g. jinja2.tests, which is real code
+            cmd += ["--nofollow-import-to=%s.tests" % m, "--nofollow-import-to=%s.*.tests" % m]
+    if "PyQt6.QtMultimedia" in qt_modules(a):                          # without its backend plugin QMediaPlayer says "Not available"
+        cmd.append("--include-qt-plugins=multimedia")
     # psutil (optional, for the banner) is picked up by itself when installed. Don't combine
     # --include-package with --nofollow-import-to for it: Nuitka then refuses to include it at all.
     if "--no-deployment-flag" in text:
@@ -239,6 +351,12 @@ def pyinstaller_command(a, target, png, native, builddir, stem):
         cmd += ["--icon", str(native)]
     if png:
         cmd += ["--add-data", "%s%s." % (png, os.pathsep)]
+    for m in qt_modules(a):
+        cmd += ["--hidden-import", m]
+    for n in bundle_imports(bundle_dists(a)):
+        cmd += ["--collect-submodules", n]
+    for m in heavy_excluded(a):
+        cmd += ["--exclude-module", m]
     cmd.append(str(a.source))
     return cmd
 
@@ -266,6 +384,15 @@ def main():
     ap.add_argument("--out", type=Path, default=HERE / "dist")
     ap.add_argument("--console", choices=("disable", "hide", "attach", "force"), default="disable",
                     help="Windows only: console window behaviour of the executable")
+    ap.add_argument("--qt-modules", default="", metavar="LIST",
+                    help="extra PyQt6 modules to bundle for the built-in Python, comma separated, e.g. "
+                         "QtMultimedia,QtSvg, or all (the terminal itself only needs QtCore, QtGui and QtWidgets; "
+                         "every module adds size - QtMultimedia adds ~30-60 MB)")
+    ap.add_argument("--bundle", default="", metavar="LIST",
+                    help="Python packages to build into the binary so they work offline in the built-in Python: "
+                         "presets 'light' (requests, PyYAML, dateutil, click, rich, tqdm, ...) and 'common' (light + "
+                         "Pillow + numpy), and/or package names, e.g. light,pandas. They must be installed here "
+                         "(--install does that). Everything else is fetched on demand at run time.")
     ap.add_argument("--jobs", type=int, default=0, help="Nuitka: parallel C compiler jobs (default: all cores)")
     ap.add_argument("--install", action="store_true", help="pip-install missing build requirements (and optional extras)")
     ap.add_argument("--no-cache", action="store_true", help="Nuitka onefile: unpack to a temp folder on every start")

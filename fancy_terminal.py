@@ -75,6 +75,516 @@ def _py_lib_dirs():
     return [os.path.join(base, "pylibs"), os.path.join(os.path.expanduser("~"), ".fancy_terminal", "pylibs")]
 
 
+# ── Packages on demand: a small pip for the built-in Python (pure stdlib) ────────────────────────────────────────
+# `python -m pip install X` and, when a script imports something that is missing, the same thing on the fly:
+# the wheel comes from PyPI, is checked against PyPI's SHA-256 and unpacked into ~/.fancy_terminal/pylibs.
+AUTOINSTALL_ENV = "FANCY_AUTOINSTALL"             # ask (default) | yes | no
+PYPI_URL = os.environ.get("FANCY_PYPI", "https://pypi.org").rstrip("/")
+
+_IMPORT_TO_DIST = {                               # import name -> PyPI project, where the two differ
+    "cv2": "opencv-python", "PIL": "pillow", "yaml": "pyyaml", "sklearn": "scikit-learn", "skimage": "scikit-image",
+    "bs4": "beautifulsoup4", "dateutil": "python-dateutil", "serial": "pyserial", "OpenSSL": "pyopenssl",
+    "Crypto": "pycryptodome", "attr": "attrs", "dotenv": "python-dotenv", "jwt": "pyjwt", "magic": "python-magic",
+    "docx": "python-docx", "pptx": "python-pptx", "git": "gitpython", "zmq": "pyzmq", "usb": "pyusb",
+    "win32api": "pywin32", "win32com": "pywin32", "win32gui": "pywin32", "pythoncom": "pywin32",
+    "mpl_toolkits": "matplotlib", "Xlib": "python-xlib", "gi": "pygobject", "fitz": "pymupdf", "lxml": "lxml",
+    "pkg_resources": "setuptools", "markdown": "markdown", "slugify": "python-slugify", "socks": "pysocks",
+    "psycopg2": "psycopg2-binary", "MySQLdb": "mysqlclient", "ruamel": "ruamel.yaml", "google": None,
+}
+_NEVER_FETCH = {"tkinter", "readline", "curses", "msvcrt", "winreg", "pwd", "grp", "fcntl", "termios", "resource",
+                "posix", "nt", "_winapi", "__main__", "sitecustomize", "usercustomize"}
+
+
+def _pip_norm(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _pip_http(url, want_json=True):
+    import urllib.request, urllib.error
+    req = urllib.request.Request(url, headers={"User-Agent": "fancy-terminal-pip", "Accept": "application/json"})
+    try:
+        r = urllib.request.urlopen(req, timeout=30)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+    if not want_json:
+        return r
+    import json
+    with r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+# versions -------------------------------------------------------------------------------------------------------
+def _pip_rel(v):
+    m = re.match(r"^\s*v?(?:\d+!)?(\d+(?:\.\d+)*)", str(v))
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def _pip_is_pre(v):
+    return bool(re.search(r"(a|b|rc|alpha|beta|c|pre|preview|dev)[-_.]?\d*", re.sub(r"^\s*v?[\d.]+", "", str(v).lower())
+                          .replace("post", "")))
+
+
+def _pip_cmp(a, b):
+    n = max(len(a), len(b)); a = a + (0,) * (n - len(a)); b = b + (0,) * (n - len(b))
+    return (a > b) - (a < b)
+
+
+def _pip_spec_ok(ver, spec):
+    """Does version `ver` satisfy a specifier text such as '>=1.2,<3' or '~=2.1'?  (simplified PEP 440)"""
+    cur = _pip_rel(ver)
+    if cur is None:
+        return True
+    for op, v in re.findall(r"(===|==|!=|~=|>=|<=|>|<)\s*([^,\s;]+)", spec or ""):
+        if v.endswith(".*"):
+            pre = _pip_rel(v[:-2])
+            same = pre is not None and cur[:len(pre)] == pre
+            ok = same if op == "==" else (not same) if op == "!=" else True
+        else:
+            want = _pip_rel(v)
+            if want is None:
+                continue
+            c = _pip_cmp(cur, want)
+            if op in ("==", "==="): ok = c == 0
+            elif op == "!=": ok = c != 0
+            elif op == ">=": ok = c >= 0
+            elif op == "<=": ok = c <= 0
+            elif op == ">": ok = c > 0
+            elif op == "<": ok = c < 0
+            else:                                              # ~=
+                ok = c >= 0 and cur[:max(len(want) - 1, 1)] == want[:max(len(want) - 1, 1)]
+        if not ok:
+            return False
+    return True
+
+
+# environment markers ("; python_version < '3.8' and sys_platform == 'win32'") ---------------------------------------
+def _pip_marker_ok(marker, extra=""):
+    if not marker or not marker.strip():
+        return True
+    env = {"python_version": "%d.%d" % sys.version_info[:2], "python_full_version": platform.python_version(),
+           "sys_platform": sys.platform, "platform_system": platform.system(), "platform_machine": platform.machine(),
+           "os_name": os.name, "implementation_name": sys.implementation.name, "extra": extra,
+           "platform_python_implementation": platform.python_implementation(),
+           "platform_release": platform.release(), "platform_version": platform.version(),
+           "implementation_version": platform.python_version()}
+    toks = re.findall(r"\(|\)|[A-Za-z_][A-Za-z_.0-9]*|===|==|!=|~=|>=|<=|>|<|'[^']*'|\"[^\"]*\"", marker)
+    pos = [0]
+
+    def peek():
+        return toks[pos[0]] if pos[0] < len(toks) else None
+
+    def take():
+        pos[0] += 1; return toks[pos[0] - 1]
+
+    def atom():
+        t = take()
+        if t[0] in "'\"": return t[1:-1], False
+        return env.get(t, ""), t in ("python_version", "python_full_version", "implementation_version")
+
+    def factor():
+        if peek() == "(":
+            take(); r = expr(); take(); return r
+        l, lv = atom()
+        op = take()
+        if op == "not": take(); op = "not in"
+        r, rv = atom()
+        if op in ("in", "not in"):
+            res = l in r
+            return res if op == "in" else not res
+        if lv or rv:
+            return _pip_spec_ok(l, op + r)
+        if op in ("==", "==="): return _pip_norm(l) == _pip_norm(r) if "extra" in marker else l == r
+        if op == "!=": return l != r
+        return False
+
+    def term():
+        r = factor()
+        while peek() == "and":
+            take(); r = factor() and r
+        return r
+
+    def expr():
+        r = term()
+        while peek() == "or":
+            take(); r = term() or r
+        return r
+    try:
+        return bool(expr())
+    except Exception:
+        return True
+
+
+def _pip_parse_req(text):
+    """'requests[socks]>=2.0 ; python_version>"3"' -> (name, specifier, extras, marker)"""
+    body, _, marker = text.partition(";")
+    m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[([^\]]*)\])?\s*\(?\s*([^)]*?)\s*\)?\s*$", body)
+    if not m:
+        return None
+    return m.group(1), m.group(3) or "", [e.strip() for e in (m.group(2) or "").split(",") if e.strip()], marker.strip()
+
+
+# which wheels fit this interpreter -------------------------------------------------------------------------------
+def _pip_machine():
+    m = platform.machine().lower()
+    return {"amd64": "x86_64", "x86_64": "x86_64", "x64": "x86_64", "arm64": "arm64", "aarch64": "aarch64"}.get(m, m)
+
+
+def _pip_plat_ok(tag):
+    if tag == "any":
+        return True
+    arch = _pip_machine()
+    if sys.platform == "win32":
+        if sys.maxsize < 2 ** 32: return tag == "win32"
+        return tag == {"x86_64": "win_amd64", "arm64": "win_arm64", "aarch64": "win_arm64"}.get(arch)
+    if sys.platform == "darwin":
+        m = re.match(r"macosx_(\d+)_(\d+)_(\w+)$", tag)
+        if not m: return False
+        major, minor, a = int(m.group(1)), int(m.group(2)), m.group(3)
+        if a not in (arch, "universal2") or (a == "universal2" and arch not in ("x86_64", "arm64")): return False
+        try:
+            cur = tuple(int(x) for x in platform.mac_ver()[0].split(".")[:2])
+        except Exception:
+            cur = (11, 0)
+        if major >= 11: return major <= cur[0]
+        return cur[0] >= 11 or minor <= (cur[1] if len(cur) > 1 else 0)
+    if sys.platform.startswith("linux"):
+        a = "aarch64" if arch in ("arm64", "aarch64") else arch
+        m = re.match(r"(manylinux|musllinux)_(\d+)_(\d+)_(\w+)$", tag)
+        legacy = {"manylinux1": (2, 5), "manylinux2010": (2, 12), "manylinux2014": (2, 17)}
+        if not m:
+            m2 = re.match(r"(manylinux\w+?)_(\w+)$", tag)
+            if not m2 or m2.group(1) not in legacy: return False
+            need, wa, kind = legacy[m2.group(1)], m2.group(2), "manylinux"
+        else:
+            kind, need, wa = m.group(1), (int(m.group(2)), int(m.group(3))), m.group(4)
+        if wa != a: return False
+        try:
+            libc = os.confstr("CS_GNU_LIBC_VERSION") or ""
+        except (ValueError, OSError, AttributeError):
+            libc = ""
+        if kind == "manylinux":
+            mm = re.search(r"glibc\s+(\d+)\.(\d+)", libc)
+            return bool(mm) and need <= (int(mm.group(1)), int(mm.group(2)))
+        return not libc                                         # musllinux: only on a musl system
+    return False
+
+
+def _pip_wheel_rank(filename):
+    """None if the wheel does not fit this interpreter, else a number (higher = more specific = better)."""
+    m = re.match(r"^(.+?)-(.+?)(?:-(\d[^-]*))?-([^-]+)-([^-]+)-([^-]+)\.whl$", filename)
+    if not m:
+        return None
+    py_tags, abi_tags, plat_tags = m.group(4).split("."), m.group(5).split("."), m.group(6).split(".")
+    minor = sys.version_info[1]
+    cp = "cp3%d" % minor
+    best = None
+    for py in py_tags:
+        for abi in abi_tags:
+            if py == cp and abi == cp: a = 3
+            elif abi == "abi3" and re.fullmatch(r"cp3(\d+)", py) and int(py[3:]) <= minor: a = 2
+            elif abi == "none" and (py in ("py3", "py2.py3") or re.fullmatch(r"py3(\d*)", py) and
+                                    (py == "py3" or int(py[3:]) <= minor)): a = 1
+            else: continue
+            for pl in plat_tags:
+                if _pip_plat_ok(pl):
+                    r = a * 2 + (0 if pl == "any" else 1)
+                    best = r if best is None or r > best else best
+    return best
+
+
+def _pip_installed(norm):
+    """Version of a distribution that is importable right now (pylibs, site-packages, bundled), or None."""
+    try:
+        import importlib.metadata as md
+        for d in md.distributions():
+            if _pip_norm(d.metadata["Name"] or "") == norm:
+                return d.version
+    except Exception:
+        pass
+    return None
+
+
+# resolving, downloading, unpacking ---------------------------------------------------------------------------------
+def _pip_project(name):
+    from urllib.parse import quote
+    return _pip_http("%s/pypi/%s/json" % (PYPI_URL, quote(name)))
+
+
+def _pip_pick(data, spec):
+    """Newest release of the project that satisfies `spec` and has a wheel for this interpreter -> (version, file)."""
+    rels = data.get("releases") or {}
+    if not rels:
+        rels = {data["info"]["version"]: data.get("urls") or []}
+    cands = []
+    for v, files in rels.items():
+        r = _pip_rel(v)
+        if r is not None and files:
+            cands.append((r, v, files))
+    cands.sort(key=lambda t: t[0] + (0,) * (8 - len(t[0])), reverse=True)
+    stable = [c for c in cands if not _pip_is_pre(c[1])]
+    for pool in (stable, cands):
+        for _, v, files in pool[:80]:
+            if not _pip_spec_ok(v, spec):
+                continue
+            best = None
+            for f in files:
+                if f.get("yanked") or f.get("packagetype") != "bdist_wheel":
+                    continue
+                if not _pip_spec_ok(".".join(map(str, sys.version_info[:3])), f.get("requires_python") or ""):
+                    continue
+                rk = _pip_wheel_rank(f["filename"])
+                if rk is not None and (best is None or rk > best[0]):
+                    best = (rk, f)
+            if best:
+                return v, best[1]
+    return None, None
+
+
+def _pip_requires(name, version, data):
+    if data["info"].get("version") == version:
+        return data["info"].get("requires_dist") or []
+    d = _pip_http("%s/pypi/%s/%s/json" % (PYPI_URL, name, version))
+    return (d or {}).get("info", {}).get("requires_dist") or []
+
+
+def _pip_unpack(whl, target):
+    import zipfile
+    root = os.path.abspath(target) + os.sep
+    with zipfile.ZipFile(whl) as z:
+        for zi in z.infolist():
+            n = zi.filename
+            if n.endswith("/"):
+                continue
+            parts = n.split("/")
+            if len(parts) > 2 and parts[0].endswith(".data"):
+                if parts[1] not in ("purelib", "platlib"):      # scripts, headers, data: not needed here
+                    continue
+                parts = parts[2:]
+            dest = os.path.abspath(os.path.join(target, *parts))
+            if not dest.startswith(root):
+                raise RuntimeError("unsafe path in wheel: %s" % n)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with z.open(zi) as src, open(dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+            if (zi.external_attr >> 16) & 0o111:
+                os.chmod(dest, 0o755)
+
+
+def _pip_uninstall_dist(norm, target):
+    """Remove a distribution from `target` using its RECORD. Returns True if something was removed."""
+    removed = False
+    if not os.path.isdir(target):
+        return False
+    for d in os.listdir(target):
+        if d.endswith(".dist-info") and _pip_norm(d[:-10].rsplit("-", 1)[0]) == norm:
+            rec = os.path.join(target, d, "RECORD")
+            dirs = {os.path.join(target, d)}
+            try:
+                with open(rec, encoding="utf-8") as fh:
+                    for line in fh:
+                        rel = line.split(",")[0].strip()
+                        if not rel: continue
+                        p = os.path.abspath(os.path.join(target, rel))
+                        if p.startswith(os.path.abspath(target) + os.sep) and os.path.isfile(p):
+                            os.remove(p); dirs.add(os.path.dirname(p))
+            except OSError:
+                pass
+            shutil.rmtree(os.path.join(target, d), True)
+            for p in sorted(dirs, key=len, reverse=True):
+                while p and os.path.abspath(p) != os.path.abspath(target):
+                    try: os.rmdir(p)
+                    except OSError: break
+                    p = os.path.dirname(p)
+            removed = True
+    return removed
+
+
+def _pip_install(reqs, target, say, upgrade=False):
+    """Install requirement strings (and their dependencies) into `target`.  Raises RuntimeError with a readable text."""
+    import hashlib
+    os.makedirs(target, exist_ok=True)
+    queue, done, count = [(r, False) for r in reqs], set(), 0
+    while queue:
+        text, is_dep = queue.pop(0)
+        pr = _pip_parse_req(text)
+        if not pr:
+            raise RuntimeError("can't read requirement %r" % text)
+        name, spec, _extras, marker = pr
+        norm = _pip_norm(name)
+        if norm in done or not _pip_marker_ok(marker):
+            continue
+        done.add(norm)
+        have = _pip_installed(norm)
+        if have and _pip_spec_ok(have, spec) and not (upgrade and not is_dep):
+            if not is_dep: say("  %s %s is already installed\n" % (name, have))
+            continue
+        data = _pip_project(name)
+        if data is None:
+            raise RuntimeError("'%s' does not exist on PyPI" % name)
+        ver, f = _pip_pick(data, spec)
+        if not f:
+            raise RuntimeError("no compiled/pure wheel of '%s'%s fits this Python (%s, %s %s). Source-only packages "
+                               "can't be built here; use 'pyruntime host' for the machine's Python instead."
+                               % (name, " " + spec if spec else "", platform.python_version(), sys.platform,
+                                  platform.machine()))
+        say("  %s %s  (%.1f MB) " % (data["info"]["name"], ver, f.get("size", 0) / 1048576))
+        tmp = os.path.join(target, ".dl-%s" % f["filename"])
+        h = hashlib.sha256()
+        with _pip_http(f["url"], want_json=False) as r, open(tmp, "wb") as out:
+            while True:
+                chunk = r.read(1 << 17)
+                if not chunk: break
+                h.update(chunk); out.write(chunk)
+        try:
+            want = (f.get("digests") or {}).get("sha256")
+            if want and h.hexdigest() != want:
+                raise RuntimeError("checksum mismatch for %s" % f["filename"])
+            _pip_uninstall_dist(norm, target)
+            _pip_unpack(tmp, target)
+        finally:
+            try: os.remove(tmp)
+            except OSError: pass
+        say("ok\n"); count += 1
+        for dep in _pip_requires(name, ver, data):
+            queue.append((dep, True))
+    if target not in sys.path:
+        sys.path.insert(0, target)
+    import importlib
+    importlib.invalidate_caches()
+    return count
+
+
+def _pip_cli(args):
+    """`python -m pip ...`: install / uninstall / list, into ~/.fancy_terminal/pylibs."""
+    err = lambda s: sys.stderr.write(s)
+    out = lambda s: (sys.stderr.write(s), sys.stderr.flush())
+    target = _py_lib_dirs()[1]
+    if not args or args[0] in ("-h", "--help", "help"):
+        sys.stdout.write("Fancy Terminal's built-in pip (pure-Python installer from PyPI wheels)\n"
+                         "  python -m pip install [-U] [--target DIR] [-r FILE] NAME[==VER] ...\n"
+                         "  python -m pip uninstall [-y] NAME ...      python -m pip list      python -m pip --version\n"
+                         "Installs into %s\n" % target)
+        return 0
+    cmd, rest = args[0], list(args[1:])
+    if cmd in ("--version", "-V"):
+        sys.stdout.write("pip (Fancy Terminal built-in) for Python %s\n" % platform.python_version()); return 0
+    if cmd == "list":
+        found = []
+        for d in (os.listdir(target) if os.path.isdir(target) else []):
+            if d.endswith(".dist-info"):
+                n, _, v = d[:-10].rpartition("-"); found.append((n, v))
+        w = max([len(n) for n, _ in found] + [7])
+        sys.stdout.write("%-*s Version\n%s %s\n" % (w, "Package", "-" * w, "-------"))
+        for n, v in sorted(found, key=lambda t: t[0].lower()):
+            sys.stdout.write("%-*s %s\n" % (w, n, v))
+        return 0
+    if cmd == "uninstall":
+        names = [a for a in rest if not a.startswith("-")]
+        rc = 0
+        for n in names:
+            if _pip_uninstall_dist(_pip_norm(n), target): sys.stdout.write("Uninstalled %s\n" % n)
+            else: err("WARNING: %s is not installed in %s\n" % (n, target)); rc = 1
+        return rc
+    if cmd != "install":
+        err("pip: unknown command %r (install, uninstall, list)\n" % cmd); return 1
+    upgrade, reqs, i = False, [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-U", "--upgrade"): upgrade = True
+        elif a in ("--target", "-t") and i + 1 < len(rest): i += 1; target = os.path.abspath(rest[i])
+        elif a in ("-r", "--requirement") and i + 1 < len(rest):
+            i += 1
+            try:
+                with open(rest[i], encoding="utf-8") as fh:
+                    reqs += [l.split("#")[0].strip() for l in fh if l.split("#")[0].strip() and not l.startswith("-")]
+            except OSError as e:
+                err("pip: can't read %s: %s\n" % (rest[i], e.strerror)); return 1
+        elif a.startswith("-"): pass                           # --user, --quiet, --no-cache-dir, ... are accepted and ignored
+        else: reqs.append(a)
+        i += 1
+    if not reqs:
+        err("pip: nothing to install\n"); return 1
+    try:
+        n = _pip_install(reqs, target, out, upgrade)
+    except RuntimeError as e:
+        err("ERROR: %s\n" % e); return 1
+    except OSError as e:
+        err("ERROR: network or disk problem: %s\n" % e); return 1
+    out("Installed %d package%s into %s\n" % (n, "" if n == 1 else "s", target))
+    return 0
+
+
+class _AutoInstall:
+    """Last entry of sys.meta_path: a top-level import nothing else could find is offered on PyPI."""
+    def __init__(self):
+        self.tried = set()
+
+    @staticmethod
+    def _from_user_code():
+        """True when the import statement is in the script itself (or a module next to it), not in a library
+        (`import requests` tries brotli, chardet, ... inside try/except: those must not trigger a download)."""
+        f = sys._getframe(2)
+        while f is not None and ("importlib" in f.f_code.co_filename or f.f_code.co_filename.startswith("<frozen")):
+            f = f.f_back
+        if f is None:
+            return False
+        if f.f_globals.get("__name__") in ("__main__", "__parents_main__"):
+            return True
+        fn = os.path.abspath(f.f_code.co_filename)
+        libs = [os.path.abspath(d) for d in _py_lib_dirs()]
+        if any(fn.startswith(d + os.sep) for d in libs) or "site-packages" in fn or "dist-packages" in fn:
+            return False
+        here = os.path.abspath(sys.path[0] or os.getcwd()) if sys.path else os.getcwd()
+        return fn.startswith(here + os.sep)
+
+    def find_spec(self, fullname, path=None, target=None):
+        mode = os.environ.get(AUTOINSTALL_ENV, "ask").strip().lower()
+        if mode in ("no", "0", "off", "false", "never") or "." in fullname or fullname.startswith("_") \
+                or fullname in self.tried or fullname in _NEVER_FETCH or fullname in getattr(sys, "stdlib_module_names", ()):
+            return None
+        if not self._from_user_code():
+            return None                                          # a library probing for an optional module: leave it
+        self.tried.add(fullname)
+        dist = _IMPORT_TO_DIST.get(fullname, fullname)
+        if not dist:
+            return None
+        try:
+            data = _pip_project(dist)
+        except Exception:
+            return None                                         # offline or PyPI unreachable: behave like before
+        if not data:
+            return None
+        info = data["info"]
+        dest = _py_lib_dirs()[1]
+        if mode not in ("yes", "1", "on", "true", "always"):
+            files = [f for fs in (data.get("releases") or {}).values() for f in fs]
+            first = min((f.get("upload_time", "9") for f in files), default="?")[:7]
+            sys.stderr.write("\nfancy: this script imports '%s', which is not installed.\n"
+                             "       PyPI project: %s %s · %d releases · first upload %s\n       %s\n"
+                             "       Install it into %s ?  [y]es / [N]o / [a]lways  " % (
+                                 fullname, info["name"], info["version"], len(data.get("releases") or {}), first,
+                                 (info.get("summary") or "")[:100], dest))
+            sys.stderr.flush()
+            try:
+                ans = (sys.stdin.readline() or "").strip().lower()
+            except Exception:
+                ans = ""
+            if ans in ("a", "always"):
+                os.environ[AUTOINSTALL_ENV] = "yes"
+            elif ans not in ("y", "yes"):
+                sys.stderr.write("       skipped.\n"); return None
+        else:
+            sys.stderr.write("\nfancy: installing '%s' from PyPI (%s=yes)\n" % (info["name"], AUTOINSTALL_ENV))
+        try:
+            _pip_install([dist], dest, lambda s: (sys.stderr.write(s), sys.stderr.flush()))
+        except (RuntimeError, OSError) as e:
+            sys.stderr.write("fancy: could not install '%s': %s\n" % (dist, e)); return None
+        import importlib.machinery
+        return importlib.machinery.PathFinder.find_spec(fullname, [dest])
+
+
 class _Exiter:                          # `exit()` / `quit()` normally come from the site module, which builds lack
     def __init__(self, name): self.name = name
     def __repr__(self): return "Use %s() or Ctrl+D (EOF) to exit" % self.name
@@ -166,9 +676,10 @@ def _py_guard(fn, skip):
             if tb is not None and tb.tb_next is not None:
                 tb = tb.tb_next
         traceback.print_exception(type(e), e, tb)
-        if isinstance(e, ModuleNotFoundError) and e.name:
-            sys.stderr.write("hint: '%s' is not part of the built-in Python. Pure-Python packages can be "
-                             "dropped into %s\n" % (e.name.split(".")[0], _py_lib_dirs()[0]))
+        if isinstance(e, ModuleNotFoundError) and e.name and "." not in e.name:
+            sys.stderr.write("hint: '%s' is not part of the built-in Python. `python -m pip install NAME` fetches it "
+                             "from PyPI (%s=yes does that automatically), or drop packages into %s\n"
+                             % (e.name.split(".")[0], AUTOINSTALL_ENV, _py_lib_dirs()[1]))
         return 1
 
 
@@ -228,12 +739,15 @@ def _py_cli(argv):
 
     def set_path(first):
         sys.path[:0] = [first] + extra
+        if not any(isinstance(f, _AutoInstall) for f in sys.meta_path):
+            sys.meta_path.append(_AutoInstall())               # last resort for imports nothing else could find
 
     if mode == "module":
-        if target.split(".")[0] in ("pip", "ensurepip", "venv"):
-            sys.stderr.write("python: the built-in Python has no pip. Put pure-Python packages into %s "
-                             "(e.g. `pip install --target pylibs PKG` on a machine that has Python).\n"
-                             % _py_lib_dirs()[0])
+        if target == "pip":
+            return _pip_cli(rest)
+        if target.split(".")[0] in ("ensurepip", "venv"):
+            sys.stderr.write("python: the built-in Python has no %s. `python -m pip install PKG` fetches wheels "
+                             "from PyPI into %s\n" % (target.split(".")[0], _py_lib_dirs()[1]))
             return 1
         set_path(os.getcwd()); sys.argv = [target] + rest
         return _py_guard(lambda: _py_run_module(target), 2)
@@ -1086,7 +1600,7 @@ class FancyTerminal(QWidget):
     RESIZE_MARGIN = 10
     RADIUS = 12
     KNOWN_CMDS = ["help","clear","exit","demo","cd","pwd","history",
-                  "echo","alias","export","unset"]
+                  "echo","alias","export","unset","pyruntime"]
     LINUX_CMDS = ("ls","cat","touch","mkdir","rmdir","rm","cp","mv","which","type","whoami",
                   "uname","env","date","df","du","head","tail","wc","grep","find","tree")
     WIN_CMDS   = ("dir","copy","del","cls","ren","rename","md","rd","set","start","ver","vol",
@@ -1116,6 +1630,9 @@ class FancyTerminal(QWidget):
         self._cwd = os.getcwd()
         self._prev_cwd = None
         self._aliases = {'ll': 'ls -la', 'la': 'ls -a', 'l': 'ls'}
+        self._py_mode = os.environ.get("FANCY_PYTHON", "auto").strip().lower()
+        if self._py_mode not in self.PY_MODES: self._py_mode = "auto"
+        self._host_info = {}
         self._py_label = self._setup_python_shims()      # python / python3 / py on PATH — before the env is copied
         self._env = self._host_env()
         # children are piped, not a tty: ask them to flush immediately, speak UTF-8 and keep colours
@@ -1296,67 +1813,149 @@ class FancyTerminal(QWidget):
 
     def _host_python_version(self, path):
         """(major, minor, micro) of a real interpreter on the host, None if there is none.
-        The Windows Store 'python.exe' is only a stub that opens the Store, so it is never run."""
+        The Windows Store 'python.exe' is only a stub that opens the Store, so it is never run.
+        Answers are cached per path, so switching `pyruntime` back and forth is instant."""
         if not path or "WindowsApps" in path:
             return None
+        cache = self.__dict__.setdefault("_host_ver_cache", {})
+        if path in cache:
+            return cache[path]
         try:
             r = subprocess.run([path, "-c", "import sys; print('%d.%d.%d' % sys.version_info[:3])"],
                                capture_output=True, text=True, timeout=4, env=self._host_env(),
                                stdin=subprocess.DEVNULL,
                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-            return tuple(int(x) for x in r.stdout.strip().split(".")) if r.returncode == 0 else None
+            v = tuple(int(x) for x in r.stdout.strip().split(".")) if r.returncode == 0 else None
         except Exception:
-            return None
+            v = None
+        cache[path] = v
+        return v
+
+    PY_MODES = ("auto", "host", "builtin")
+
+    def _path_without_shims(self):
+        d = getattr(self, "_shim_dir", None)
+        parts = os.environ.get("PATH", "").split(os.pathsep)
+        if d:
+            parts = [x for x in parts if os.path.normcase(x) != os.path.normcase(d)]
+        return os.pathsep.join(parts)
 
     def _setup_python_shims(self):
-        """Make `python`, `python3` and `py` work inside the terminal.  Returns the banner text for the version.
+        """(Re)build the `python`, `python3` and `py` shims for self._py_mode.  Returns the banner text.
 
-        Built binary: the built-in Python answers (this executable in Python mode) — unless the host has
-                      a STRICTLY newer Python under that name, then the host's one is left alone.
-                      Same or older host Python: the built-in one wins, so a script behaves the same everywhere.
-        From source:  the host's Python is used; only names the host lacks point at the interpreter running us.
+        auto    Built binary: the built-in Python answers (this executable in Python mode) — unless the host
+                has a STRICTLY newer Python under that name, then the host's one is left alone.  Same or older
+                host Python: the built-in one wins, so a script behaves the same everywhere.
+                From source: the host's Python is used; only names the host lacks point at the interpreter
+                running us.
+        host    The machine's Python (and its installed packages) answers; names it lacks fall back.
+        builtin Always the built-in interpreter.
+        Safe to call again: the old shim directory is removed from PATH and deleted first.
         """
         win = os.name == "nt"
         names = ("python", "python3", "pythonw", "py") if win else ("python", "python3")
+        mode = self._py_mode
         mine = tuple(sys.version_info[:3])
         ver = lambda t: ".".join(str(x) for x in t)
         label = ver(mine)
-        paths = {n: shutil.which(n) for n in names}
+
+        old = getattr(self, "_shim_dir", None)
+        os.environ["PATH"] = self._path_without_shims()
+        if old:
+            shutil.rmtree(old, True)
+        self._shim_dir = None
+
+        search = os.environ["PATH"]
+        paths = {n: shutil.which(n, path=search) for n in names}
+        paths = {n: (None if p and "WindowsApps" in p else p) for n, p in paths.items()}
+        host = {n: self._host_python_version(paths[n]) for n in names if n != "pythonw"}
+        if "python" in host: host["pythonw"] = host["python"]                 # pythonw follows python
+        self._host_info = {n: (paths[n], host[n]) for n in names if host.get(n)}
+        ref = next((n for n in ("python", "python3", "py") if host.get(n)), None)   # first real host python
+        fill = {}                                                              # name -> argv, besides the built-in
         if FROZEN:
             base = [_self_exe(), RUNNER_FLAG]
-            host = {n: self._host_python_version(paths[n]) for n in names if n != "pythonw"}
-            host["pythonw"] = host.get("python")                  # pythonw follows python
-            use = [n for n in names if host[n] is None or host[n] <= mine]
-            ref = next((n for n in ("python", "python3") if host[n]), None)       # first real host python
-            if ref and ref not in use:
-                label = "%s · host (newer than built-in %s)" % (ver(host[ref]), ver(mine))
-            elif ref:
-                label = "%s · built-in (host has %s)" % (ver(mine), ver(host[ref]))
+            if mode == "builtin":
+                use = list(names)
+            elif mode == "host":
+                use = [n for n in names if not host.get(n)]
+                if ref in ("python", "python3"):                               # python3 missing -> the host's python
+                    fill = {n: [paths[ref]] for n in use if n in ("python3", "pythonw")}
             else:
+                use = [n for n in names if not host.get(n) or host[n] <= mine]
+            if not ref:
                 label = "%s · built-in" % ver(mine)
+            elif mode == "builtin":
+                label = "%s · built-in (forced; host has %s)" % (ver(mine), ver(host[ref]))
+            elif mode == "host":
+                label = "%s · host (forced; built-in is %s)" % (ver(host[ref]), ver(mine))
+            elif ref not in use:
+                label = "%s · host (newer than built-in %s)" % (ver(host[ref]), ver(mine))
+            else:
+                label = "%s · built-in (host has %s)" % (ver(mine), ver(host[ref]))
         else:
             base = [sys.executable]
-            use = [n for n in names if not paths[n] or "WindowsApps" in paths[n]]
-        if not use or not base[0]:
-            return label
-        try:
-            d = tempfile.mkdtemp(prefix="fancy_term_bin_")
-            atexit.register(shutil.rmtree, d, True)
-            for n in use:
-                argv = base + (["--launcher"] if FROZEN and n == "py" else [])
-                if win:
-                    with open(os.path.join(d, n + ".cmd"), "w", newline="") as fh:
-                        fh.write('@echo off\r\n"%s"%s %%*\r\nexit /b %%errorlevel%%\r\n'
-                                 % (argv[0], "".join(" " + a for a in argv[1:])))
-                else:
-                    p = os.path.join(d, n)
-                    with open(p, "w") as fh:
-                        fh.write('#!/bin/sh\nexec %s "$@"\n' % " ".join(shlex.quote(a) for a in argv))
-                    os.chmod(p, 0o755)
-            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
-        except Exception:
-            pass
+            use = list(names) if mode == "builtin" else [n for n in names if not paths[n]]
+            if mode == "builtin":
+                label = "%s · this interpreter (forced)" % ver(mine)
+            elif ref:
+                label = "%s · host" % ver(host[ref])
+        pips = []                                             # built-in pip: only where the machine has none (or when forced)
+        if FROZEN and mode != "host":
+            pips = [n for n in ("pip", "pip3") if mode == "builtin" or not shutil.which(n, path=search)]
+        if (use or pips) and base[0]:
+            try:
+                d = tempfile.mkdtemp(prefix="fancy_term_bin_")
+                atexit.register(shutil.rmtree, d, True)
+                for n in use:
+                    argv = fill.get(n) or (base + (["--launcher"] if FROZEN and n == "py" else []))
+                    self._write_shim(d, n, argv)
+                for n in pips:
+                    self._write_shim(d, n, base + ["-m", "pip"])
+                os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
+                self._shim_dir = d
+            except Exception:
+                pass
+        if "_env" in self.__dict__:                                            # a re-run: children see the new PATH
+            self._env["PATH"] = os.environ["PATH"]
         return label
+
+    @staticmethod
+    def _write_shim(d, name, argv):
+        if os.name == "nt":
+            with open(os.path.join(d, name + ".cmd"), "w", newline="") as fh:
+                fh.write('@echo off\r\n"%s"%s %%*\r\nexit /b %%errorlevel%%\r\n'
+                         % (argv[0], "".join(" " + a for a in argv[1:])))
+        else:
+            p = os.path.join(d, name)
+            with open(p, "w") as fh:
+                fh.write('#!/bin/sh\nexec %s "$@"\n' % " ".join(shlex.quote(a) for a in argv))
+            os.chmod(p, 0o755)
+
+    def _pyruntime(self, arg):
+        """`pyruntime [auto|host|builtin]` — show or change which Python answers python / python3 / py."""
+        arg = arg.strip().lower()
+        if arg:
+            if arg not in self.PY_MODES:
+                self.tw.write("  usage: pyruntime [auto|host|builtin]\n\n", color="#e05a6a"); return
+            self._py_mode = arg
+            self._py_label = self._setup_python_shims()
+            self._which_cache = {}; self._path_cache = None
+        dim = "#6f8898"
+        self.tw.write(f"  python    {self._py_label}\n", color="#8fa8bc")
+        self.tw.write(f"  mode      {self._py_mode}   (auto · host · builtin)\n", color=dim)
+        if self._host_info:
+            seen = set()
+            for n, (pth, v) in self._host_info.items():
+                if pth in seen: continue
+                seen.add(pth)
+                self.tw.write(f"  host      {'.'.join(map(str, v))}  {pth}\n", color=dim)
+        else:
+            self.tw.write("  host      no Python found on PATH\n", color=dim)
+        if not arg:
+            self.tw.write("  host = this machine's Python and packages · builtin = the interpreter inside the app\n",
+                          color=dim)
+        self.tw.write("\n")
 
     def _py_script_cmd(self, text):
         """`script.py args` -> `python script.py args` (no file association or exec bit needed)."""
@@ -2010,6 +2609,7 @@ class FancyTerminal(QWidget):
                 "Python:  python script.py [args]  ·  python -c CODE  ·  python -m MOD  ·  python (prompt)\n"
                 "         py / python3 work too, and a bare 'script.py' runs it. A built binary carries its own\n"
                 "         Python (a newer one on the host wins). Extra pure-Python packages: <binary dir>/pylibs\n"
+                "         pyruntime [auto|host|builtin] picks the interpreter: host = this machine's Python + packages\n"
                 "\n"
                 "Keys:  Tab complete · → accept suggestion · ↑↓ history (matches what you typed)\n"
                 "       Ctrl+R search · Ctrl+C copy / stop · Ctrl+D EOF / exit · Ctrl+L clear\n"
@@ -2028,6 +2628,8 @@ class FancyTerminal(QWidget):
                 for i, cmd in enumerate(self._history, 1):
                     self.tw.write(f"  {i:4d}  {cmd}\n")
                 self.tw.write("\n")
+        elif text == 'pyruntime' or text.startswith('pyruntime '):
+            self._pyruntime(text[9:])
         elif text == 'alias':
             if not self._aliases: self.tw.write("  (none)\n\n", color="#6f8898")
             else:
@@ -2454,10 +3056,15 @@ class FancyTerminal(QWidget):
         self._cmd_start = time.time()
         self.tw.ansi.reset()
         self.worker = ShellWorker(cmd, cwd=self._cwd, env=self._env)
+        self._out_tail = ""
+        self.worker.chunk.connect(self._note_output)
         self.worker.chunk.connect(self.tw.write_ansi)
         self.worker.done.connect(self._on_shell_done)
         self._set_busy(True)
         self.worker.start()
+
+    def _note_output(self, chunk):
+        self._out_tail = (self._out_tail + str(chunk))[-3000:]
 
     def _on_shell_done(self, code):
         elapsed = time.time() - self._cmd_start if self._cmd_start else 0.0
@@ -2473,7 +3080,17 @@ class FancyTerminal(QWidget):
             self.tw.write(f"{label} · {fmt_elapsed(elapsed)}\n", color="#e05a6a")
             if not killed:
                 self._error_ripple()
+                self._py_hint()
         self.tw.write("\n")
+
+    def _py_hint(self):
+        """A script failed on a missing module while the built-in Python answered although the machine has one."""
+        t = getattr(self, "_out_tail", "")
+        if not (FROZEN and self._py_mode != "host" and self._host_info):
+            return
+        if "No module named" in t or "ModuleNotFoundError" in t or "is required" in t:
+            self.tw.write("hint: the built-in Python lacks that module · 'pyruntime host' switches python / py "
+                          "to the Python installed on this machine\n", color="#8fa8bc")
 
 
 def main():
