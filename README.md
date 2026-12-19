@@ -8,10 +8,8 @@ A frameless, neon-styled desktop terminal for Windows (works on macOS/Linux too)
   ╚  ╩ ╩╝╚╝╚═╝ ╩   ╩ ╚═╝╩╚═╩ ╩╩╝╚╝╩ ╩╩═╝
 ```
 
-<!-- Replace with an actual screenshot: assets/screenshot.png -->
-<p align="center">
-  <img src="assets/screenshot.png" alt="fancy_terminal screenshot" width="820">
-</p>
+<img width="737" height="513" alt="image" src="https://github.com/user-attachments/assets/6c7605e9-ac12-435c-8165-d353d79af26c" />
+
 
 ---
 
