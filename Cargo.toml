@@ -1,0 +1,59 @@
+[package]
+name = "fancy_terminal"
+version = "2.0.1"
+edition = "2021"
+rust-version = "1.95"
+description = "A frameless, neon-styled desktop terminal"
+license = "MIT"
+build = "build.rs"
+publish = false
+
+[dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+softbuffer = "0.4"
+swash = "0.2"
+fontdb = "0.24"
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+unicode-width = "0.2"
+sha2 = "0.10"
+png = "0.17"
+glob = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+x11rb = { version = "0.13", default-features = false, features = ["allow-unsafe-code", "dl-libxcb"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2
